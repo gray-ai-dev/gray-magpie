@@ -504,18 +504,21 @@ test("config hook declares gray provider, GRAY_API_KEY env, and preserves user o
     assert.equal(cfg.provider.gray.decide, true)
     assert.equal(cfg.provider.gray.searches, true)
     assert.equal(cfg.provider.gray.deferredTools, true)
+    assert.equal(cfg.provider.gray.passthrough, true)
 
     // Preserves pre-existing config overrides
     const existing = {
       provider: {
         gray: {
           api: "https://custom.example/v1",
+          passthrough: false,
           models: { "custom/m": { id: "custom/m" } },
         },
       },
     }
     await hooks.config(existing)
     assert.equal(existing.provider.gray.api, "https://custom.example/v1")
+    assert.equal(existing.provider.gray.passthrough, false)
     assert.deepEqual(existing.provider.gray.models, { "custom/m": { id: "custom/m" } })
   })
 })
@@ -721,7 +724,7 @@ test("API Key sign-in checks the key at Gray's API, and auth.import handles vali
     assert.deepEqual(res, { type: "success", key: "gray_key_valid_12345", accountId: "work-mac", uid: "key_01", metadata: { keyId: "key_01" } })
     assert.equal(calls[0].url, "https://api.gray.ai/v1/key")
     assert.equal(calls[0].headers.get("authorization"), "Bearer gray_key_valid_12345")
-    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.0")
+    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.1")
   })
 
   // a saved origin, from the plugin's options, is where the key is checked
@@ -899,6 +902,112 @@ test("loader().fetch normalizes protocol auth headers, rewrites Gemini /v1 <-> /
   assert.equal(seen[4].headers.get("authorization"), "Bearer gray_key_live_12345678")
   assert.equal(seen[4].headers.get("x-gray-routing"), '{"verifiable":false}')
   assert.equal(seen[4].headers.get("x-gray-routing-params"), '{"mode":"flex"}')
+})
+
+test("passthrough straight to Gray keeps agent headers, query, and raw body bytes, swaps the credential, and drops Magpie headers", async () => {
+  const agentHeaders = {
+    "user-agent": "claude-cli/2.1.336 (external, sdk-cli)",
+    "x-app": "cli",
+    "anthropic-version": "2023-06-01",
+    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14",
+    "anthropic-dangerous-direct-browser-access": "true",
+    "x-stainless-lang": "js",
+    "x-stainless-package-version": "0.70.0",
+    "x-stainless-retry-count": "0",
+    "x-claude-code-session-id": "cc-session-123",
+    accept: "application/json",
+    "content-type": "application/json",
+  }
+  const magpieHeaders = {
+    "x-magpie-caller-agent": "claude",
+    "x-magpie-session": "s-1",
+    "x-magpie-work-dir": "/tmp/project",
+  }
+  const rawBody = '{  "stream" : false , "tools": [] , "model": "anthropic/claude-sonnet-5",  "max_tokens": 32000 , "messages": [ { "role": "user", "content": "hi" } ] }'
+
+  const seen = []
+  await withMockFetch(async (input, init) => {
+    const req = input instanceof Request ? input : null
+    const body = init?.body !== undefined ? await new Response(init.body).text() : req && req.method !== "GET" ? await req.clone().text() : undefined
+    seen.push({ url: req ? req.url : String(input), headers: new Headers(init?.headers ?? req?.headers), body })
+    return jsonResponse({ ok: true })
+  }, async () => {
+    const hooks = await GrayAuthPlugin({})
+    const { fetch } = await hooks.auth.loader(async () => ({ type: "api", key: LIVE_KEY }))
+    const incomingHeaders = {
+      ...agentHeaders,
+      ...magpieHeaders,
+      authorization: "Bearer agent-magpie-key",
+      "x-api-key": "agent-magpie-key",
+    }
+    await fetch("https://api.gray.ai/v1/messages?beta=true", { method: "POST", headers: incomingHeaders, body: rawBody })
+    await fetch(new Request("https://api.gray.ai/v1/messages?beta=true", { method: "POST", headers: incomingHeaders, body: rawBody }))
+    await fetch("https://api.gray.ai/v1beta/messages?beta=true", { method: "POST", headers: incomingHeaders, body: rawBody })
+  })
+
+  assert.equal(seen.length, 3)
+  for (const sent of seen) {
+    assert.equal(sent.url, "https://api.gray.ai/v1/messages?beta=true")
+    assert.equal(sent.body, rawBody)
+    for (const [k, v] of Object.entries(agentHeaders)) assert.equal(sent.headers.get(k), v, k)
+    assert.equal(sent.headers.get("x-api-key"), LIVE_KEY)
+    assert.equal(sent.headers.get("authorization"), null)
+    for (const [, v] of sent.headers) assert.equal(v.includes("agent-magpie-key"), false)
+    assert.deepEqual([...sent.headers.keys()].filter((k) => k.startsWith("x-magpie-")), [])
+  }
+})
+
+test("passthrough straight to Gray drops other vendors' credential and account-identity headers while keeping agent headers", async () => {
+  const codexHeaders = {
+    "user-agent": "codex_cli_rs/0.2.0",
+    originator: "codex_cli_rs",
+    version: "0.2.0",
+    "session-id": "codex-s-1",
+    "x-codex-turn-metadata": '{"turn_id":"t-1"}',
+    "x-openai-subagent": "review",
+    "x-gray-routing": '{"verifiable":false}',
+    accept: "text/event-stream",
+    "content-type": "application/json",
+  }
+  const foreignHeaders = {
+    "chatgpt-account-id": "acct-other-vendor",
+    "x-oai-attestation": "attest-other-vendor",
+    "x-openai-actor-authorization": "Bearer actor-other-vendor",
+    "openai-organization": "org-other-vendor",
+    "openai-project": "proj-other-vendor",
+    "anthropic-organization-id": "anth-org-other",
+    "x-goog-user-project": "gcp-proj-other",
+    "x-openai-api-key": "sk-other-openai",
+    "x-anthropic-api-key": "sk-ant-other",
+    "api-key": "azure-other-key",
+    "proxy-authorization": "Basic proxy-cred",
+    cookie: "session=other-cookie",
+    "x-auth-token": "other-auth-token",
+    "ocp-apim-subscription-key": "azure-sub-key",
+    "x-amz-security-token": "aws-sec-token",
+    "x-github-token": "gh-other-token",
+    "copilot-session-token": "cop-sess-token",
+  }
+
+  const seen = []
+  await withMockFetch(async (input, init) => {
+    const req = input instanceof Request ? input : null
+    seen.push({ url: req ? req.url : String(input), headers: new Headers(init?.headers ?? req?.headers) })
+    return jsonResponse({ ok: true })
+  }, async () => {
+    const hooks = await GrayAuthPlugin({})
+    const { fetch } = await hooks.auth.loader(async () => ({ type: "api", key: LIVE_KEY }))
+    await fetch("https://api.gray.ai/v1/responses", {
+      method: "POST",
+      headers: { ...codexHeaders, ...foreignHeaders },
+      body: '{"model":"openai/gpt-6-luna"}',
+    })
+  })
+
+  assert.equal(seen.length, 1)
+  for (const [k, v] of Object.entries(codexHeaders)) assert.equal(seen[0].headers.get(k), v, k)
+  for (const k of Object.keys(foreignHeaders)) assert.equal(seen[0].headers.get(k), null, k)
+  assert.equal(seen[0].headers.get("authorization"), `Bearer ${LIVE_KEY}`)
 })
 
 // ---- auth.options, auth.usage, and auth.action ---------------------------------
