@@ -26,6 +26,8 @@ If a model only advertises a subset of protocols, the plugin picks from what the
 
 On each request, the fetch wrapper normalizes the authentication header and `/v1` vs `/v1beta` path prefix according to the request path so secondary `also` protocols work without body edits.
 
+The plugin sets `passthrough: true` on the `gray` provider so Magpie hands over requests relayed in the agent's own API as sent: the agent's body bytes (with only `model` renamed), its query string, and its headers. That lets Claude Code's and Codex's requests reach Gray as the agent wrote them, so a provider behind Gray that serves only that agent recognises it. The plugin still puts the account's Gray key or local proxy token in the auth header and drops other vendors' credential and account-identity headers. This needs Magpie builds after 2026-12-04; older builds ignore the field. A request that Magpie's masking, a hook, a middleware, or a held conversation changed still goes the usual way (set `magpie provider set gray unmasked=yes` if you do not want Magpie masking to rewrite requests).
+
 ## Usage
 
 `auth.usage` reads `GET /v1/key` (through the Gray app for a Local Client account) to report remaining USD credits, optional spend-limit windows (daily, weekly, monthly, or lifetime), 30-day spend, and quick links to the credits and activity pages in Gray Console.
