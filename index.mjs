@@ -1043,6 +1043,7 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
         decide: true,
         searches: true,
         deferredTools: true,
+        passthrough: true,
         ...was,
         models: was.models ?? {},
       }

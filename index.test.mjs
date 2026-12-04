@@ -504,18 +504,21 @@ test("config hook declares gray provider, GRAY_API_KEY env, and preserves user o
     assert.equal(cfg.provider.gray.decide, true)
     assert.equal(cfg.provider.gray.searches, true)
     assert.equal(cfg.provider.gray.deferredTools, true)
+    assert.equal(cfg.provider.gray.passthrough, true)
 
     // Preserves pre-existing config overrides
     const existing = {
       provider: {
         gray: {
           api: "https://custom.example/v1",
+          passthrough: false,
           models: { "custom/m": { id: "custom/m" } },
         },
       },
     }
     await hooks.config(existing)
     assert.equal(existing.provider.gray.api, "https://custom.example/v1")
+    assert.equal(existing.provider.gray.passthrough, false)
     assert.deepEqual(existing.provider.gray.models, { "custom/m": { id: "custom/m" } })
   })
 })
