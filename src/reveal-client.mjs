@@ -78,7 +78,7 @@ function callRevealViaSocket(socketPath, args, signal) {
         params: {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: {},
-          clientInfo: { name: "gray-magpie", version: "0.1.0" },
+          clientInfo: { name: "gray-magpie", version: "0.1.1" },
         },
       });
     });

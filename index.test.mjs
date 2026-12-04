@@ -724,7 +724,7 @@ test("API Key sign-in checks the key at Gray's API, and auth.import handles vali
     assert.deepEqual(res, { type: "success", key: "gray_key_valid_12345", accountId: "work-mac", uid: "key_01", metadata: { keyId: "key_01" } })
     assert.equal(calls[0].url, "https://api.gray.ai/v1/key")
     assert.equal(calls[0].headers.get("authorization"), "Bearer gray_key_valid_12345")
-    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.0")
+    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.1")
   })
 
   // a saved origin, from the plugin's options, is where the key is checked
