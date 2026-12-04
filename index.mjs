@@ -664,15 +664,45 @@ function formatUsage(data, { auth, cardActions } = {}) {
 
 // ---- Request fetch wrapper (protocol auth + Gemini /v1beta + routing headers) -
 
-// Magpie's own headers, for the plugin to read and never for Gray (Magpie's host takes them off
-// every fetch it carries; Gray Local's transport is not one). The client names a session from these
-// two, and gets them only when it takes them off before it forwards.
+// Magpie's own headers, for the plugin to read and never for Gray (Magpie's host takes its known
+// set off globalThis.fetch, and the plugin drops the whole x-magpie-* prefix itself on every
+// outgoing request). Gray Local names a session from these two, and gets them only when it takes
+// them off before it forwards.
 const MAGPIE_PREFIX = "x-magpie-"
 const MAGPIE_SESSION_HEADERS = new Set(["x-magpie-session", "x-magpie-subagent"])
 
 function dropMagpieHeaders(headers, keepSession) {
   for (const name of [...headers.keys()]) {
     if (name.startsWith(MAGPIE_PREFIX) && !(keepSession && MAGPIE_SESSION_HEADERS.has(name))) headers.delete(name)
+  }
+}
+
+// Credentials and account identities of other vendors that a passthrough request may still carry
+// (Magpie's RequestHeaderPassable keeps back Authorization, x-api-key, x-goog-api-key, api-key,
+// Cookie and Proxy-*, but lets vendor-specific account, org and attestation headers reach the
+// plugin). Dropped before Gray, on both direct and Gray Local requests.
+const FOREIGN_AUTH_HEADERS = new Set([
+  "api-key",
+  "cookie",
+  "proxy-authorization",
+  "chatgpt-account-id",
+  "x-oai-attestation",
+  "openai-organization",
+  "openai-project",
+  "anthropic-organization-id",
+  "x-goog-user-project",
+  "x-auth-token",
+  "ocp-apim-subscription-key",
+  "x-amz-security-token",
+  "x-github-token",
+  "copilot-session-token",
+])
+
+function dropForeignAuthHeaders(headers) {
+  for (const name of [...headers.keys()]) {
+    if (FOREIGN_AUTH_HEADERS.has(name) || name.includes("authorization") || name.endsWith("-api-key")) {
+      headers.delete(name)
+    }
   }
 }
 
@@ -743,6 +773,7 @@ async function sendThroughLocal({ url, pathname, req, init, h, through, base, lo
   if (typeof init.body === "string" && MAGPIE_PLACEHOLDER_RE.test(init.body)) {
     notify?.("Magpie redaction is active on Gray; enable 'Send requests unmasked' (magpie provider set gray unmasked=yes) to avoid double-masking.")
   }
+  dropForeignAuthHeaders(h)
   setCredential(h, pathname, through.localProxyToken)
   h.delete("host")
   dropMagpieHeaders(h, through.dropsMagpieHeaders === true)
@@ -800,6 +831,7 @@ function createGrayFetch({ key, pluginOptions, getLiveOptions, origin, remote = 
     // wrapper applies. Any other address (a model's own) gets no Gray key, and loses any auth header
     // or query parameter carrying it (an SDK may have set its apiKey there): the request goes as the
     // host made it.
+    dropMagpieHeaders(h, false)
     if (!underOrigin(url, remote)) {
       for (const name of AUTH_HEADERS) if (h.get(name)?.includes(key)) h.delete(name)
       const cleanUrl = stripKeyFromQuery(url, key)
@@ -809,6 +841,7 @@ function createGrayFetch({ key, pluginOptions, getLiveOptions, origin, remote = 
 
     // The account's address at Gray, where the key's own routing defaults apply, or the request's
     // own header. A redirect is never followed: the key, in whichever header, would go along.
+    dropForeignAuthHeaders(h)
     setCredential(h, pathname, key)
     const res = req
       ? url === req.url

@@ -1882,3 +1882,159 @@ test("OpenCode 2 keeps a Local Client account's model list when the client goes 
   assert.equal(local.received.length, 1)
   assert.equal(calls.length, 0)
 })
+
+// ---- Passthrough fidelity & foreign vendor credential stripping through Gray Local ----------
+
+const PASSTHROUGH_AGENT_HEADERS = {
+  "user-agent": "claude-cli/2.1.336 (external, sdk-cli)",
+  "x-app": "cli",
+  "anthropic-version": "2023-06-01",
+  "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14",
+  "anthropic-dangerous-direct-browser-access": "true",
+  "x-stainless-lang": "js",
+  "x-stainless-package-version": "0.70.0",
+  "x-stainless-retry-count": "0",
+  "x-claude-code-session-id": "cc-session-123",
+  accept: "application/json",
+  "content-type": "application/json",
+}
+
+const PASSTHROUGH_MAGPIE_HEADERS = {
+  "x-magpie-caller-agent": "claude",
+  "x-magpie-session": "s-1",
+  "x-magpie-work-dir": "/tmp/project",
+}
+
+const PASSTHROUGH_FOREIGN_HEADERS = {
+  "chatgpt-account-id": "acct-other-vendor",
+  "x-oai-attestation": "attest-other-vendor",
+  "x-openai-actor-authorization": "Bearer actor-other-vendor",
+  "openai-organization": "org-other-vendor",
+  "openai-project": "proj-other-vendor",
+  "anthropic-organization-id": "anth-org-other",
+  "x-goog-user-project": "gcp-proj-other",
+  "x-openai-api-key": "sk-other-openai",
+  "x-anthropic-api-key": "sk-ant-other",
+  "api-key": "azure-other-key",
+  "proxy-authorization": "Basic proxy-cred",
+  cookie: "session=other-cookie",
+  "x-auth-token": "other-auth-token",
+  "ocp-apim-subscription-key": "azure-sub-key",
+  "x-amz-security-token": "aws-sec-token",
+  "x-github-token": "gh-other-token",
+  "copilot-session-token": "cop-sess-token",
+}
+
+const PASSTHROUGH_RAW_BODY = '{  "stream" : false , "tools": [] , "model": "anthropic/claude-sonnet-5",  "max_tokens": 32000 , "messages": [ { "role": "user", "content": "hi" } ] }'
+
+function assertPassthroughRecord(rec, { expectedCredentialHeader, expectedCredentialValue, expectedMagpieKeys, forbiddenSecret }) {
+  assert.equal(rec.url, "/v1/messages?beta=true")
+  assert.equal(rec.body, PASSTHROUGH_RAW_BODY)
+  for (const [k, v] of Object.entries(PASSTHROUGH_AGENT_HEADERS)) {
+    assert.equal(rec.headers[k], v, k)
+  }
+  if (expectedCredentialHeader) {
+    assert.equal(rec.headers[expectedCredentialHeader], expectedCredentialValue)
+  }
+  for (const k of Object.keys(PASSTHROUGH_FOREIGN_HEADERS)) {
+    assert.equal(rec.headers[k], undefined, k)
+  }
+  for (const value of Object.values(rec.headers)) {
+    assert.equal(String(value).includes(forbiddenSecret), false)
+  }
+  assert.deepEqual(Object.keys(rec.headers).filter((k) => k.startsWith("x-magpie-")).sort(), expectedMagpieKeys)
+}
+
+test("passthrough for an API key account through Gray Local keeps agent headers, query, and raw body bytes, and drops foreign vendor credentials", async (t) => {
+  const calls = stubFetch(t, () => {
+    throw new Error("globalThis.fetch is not for Gray Local requests")
+  })
+  const incomingHeaders = {
+    ...PASSTHROUGH_AGENT_HEADERS,
+    ...PASSTHROUGH_MAGPIE_HEADERS,
+    ...PASSTHROUGH_FOREIGN_HEADERS,
+    authorization: "Bearer agent-magpie-key",
+    "x-api-key": "agent-magpie-key",
+  }
+
+  for (const [name, routing, toClientMagpie] of [
+    ["routing on", { enabled: true }, ["x-magpie-session"]],
+    ["released client without routing", null, []],
+  ]) {
+    const upstream = await startServer(t)
+    const local = await startFakeLocal(t, { routing, proxy: relayTo(upstream, { dropsMagpie: routing?.enabled === true }) })
+    const { fetch } = await accountFetch(local)
+
+    assert.equal((await fetch(`${ORIGIN}/v1/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders))).status, 200, name)
+    assert.equal((await fetch(new Request(`${ORIGIN}/v1/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders)))).status, 200, name)
+    assert.equal((await fetch(`${ORIGIN}/v1beta/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders))).status, 200, name)
+
+    assert.equal(local.received.length, 3, name)
+    assert.equal(upstream.received.length, 3, name)
+    for (const r of local.received) {
+      assertPassthroughRecord(r, {
+        expectedCredentialHeader: "x-api-key",
+        expectedCredentialValue: local.proxyToken,
+        expectedMagpieKeys: toClientMagpie,
+        forbiddenSecret: "agent-magpie-key",
+      })
+      assert.equal(r.headers.authorization, undefined, name)
+    }
+    for (const r of upstream.received) {
+      assertPassthroughRecord(r, {
+        expectedMagpieKeys: [],
+        forbiddenSecret: "agent-magpie-key",
+      })
+    }
+    noKeyIn(local.received)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test("passthrough for a Local Client account keeps agent headers, query, and raw body bytes, and drops foreign vendor credentials", async (t) => {
+  const calls = stubFetch(t, () => {
+    throw new Error("globalThis.fetch is not for a Local Client account")
+  })
+  const incomingHeaders = {
+    ...PASSTHROUGH_AGENT_HEADERS,
+    ...PASSTHROUGH_MAGPIE_HEADERS,
+    ...PASSTHROUGH_FOREIGN_HEADERS,
+    authorization: "Bearer agent-magpie-key",
+    "x-api-key": SENTINEL,
+  }
+
+  for (const [name, routing, toClientMagpie] of [
+    ["routing on", { enabled: true }, ["x-magpie-session"]],
+    ["released client without routing", null, []],
+  ]) {
+    const upstream = await startServer(t)
+    const local = await startFakeLocal(t, { routing, proxy: relayTo(upstream, { dropsMagpie: routing?.enabled === true }) })
+    const hooks = await GrayAuthPlugin({}, { localDataDir: local.dataDir })
+    const { fetch } = await hooks.auth.loader(async () => LOCAL_ACCOUNT)
+
+    assert.equal((await fetch(`${ORIGIN}/v1/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders))).status, 200, name)
+    assert.equal((await fetch(new Request(`${ORIGIN}/v1/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders)))).status, 200, name)
+    assert.equal((await fetch(`${ORIGIN}/v1beta/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders))).status, 200, name)
+
+    assert.equal(local.received.length, 3, name)
+    assert.equal(upstream.received.length, 3, name)
+    for (const r of local.received) {
+      assertPassthroughRecord(r, {
+        expectedCredentialHeader: "x-api-key",
+        expectedCredentialValue: local.proxyToken,
+        expectedMagpieKeys: toClientMagpie,
+        forbiddenSecret: "agent-magpie-key",
+      })
+      assert.equal(r.headers.authorization, undefined, name)
+    }
+    for (const r of upstream.received) {
+      assertPassthroughRecord(r, {
+        expectedMagpieKeys: [],
+        forbiddenSecret: "agent-magpie-key",
+      })
+    }
+    nothingOf(local.received, SENTINEL, KEY)
+    nothingOf(upstream.received, SENTINEL, local.proxyToken)
+  }
+  assert.equal(calls.length, 0)
+})
