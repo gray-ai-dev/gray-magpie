@@ -1,0 +1,97 @@
+# @gray/magpie
+
+The official Gray provider plugin for [Magpie](https://usemagpie.ai) and OpenCode (1.x and 2.x). It connects to Gray's confidential multi-model API at `https://api.gray.ai`; the console is at `https://gray.ai`.
+
+## Sign in
+
+Magpie shows two sign-in buttons:
+
+- **API Key**: paste a Gray API key (`gray_key_...`). The plugin checks it with `GET /v1/key` and sends requests to Gray with it.
+- **Local Client**: sign in through the Gray app (Gray Local) running on this machine, which holds your Gray key. The plugin stores no key for this account: every request goes through the Gray app's local proxy with the app's local token, and the Gray app forwards it with its own key. Sign-in fails with a message that says what to do when the Gray app is not installed, not running, or has no Gray API key yet.
+
+Magpie can also import a key from `~/.config/gray/api-key`, and when no account is stored the plugin reads `GRAY_API_KEY` from the environment. A Local Client account never uses `GRAY_API_KEY`. Set `GRAY_BASE_URL` (or `origin` / `baseURL` in plugin options) to point at another Gray origin such as staging; an account or config that already names an origin keeps it.
+
+## Model discovery and protocol routing
+
+The plugin reads the key's catalog from `GET /v1/models`, reads USD-per-million pricing directly from `pricing_per_million` when present (falling back to per-token `pricing` multiplied by 1,000,000, including prompt cache read and write rates), and maps each model's limits, modalities, reasoning, and tool-calling capabilities.
+
+Gray's confidential entry advertises all reachable protocols in each model's `endpoints` list, including cross-protocol translations. To keep requests on each vendor's native wire protocol by default while keeping the remaining advertised protocols available via `also`, the plugin orders advertised protocols by model family:
+
+- `anthropic/*` -> `@ai-sdk/anthropic` (`/v1/messages`, `x-api-key`)
+- `openai/*` -> `@ai-sdk/openai` (`/v1/responses`, `Authorization: Bearer`)
+- `google/*` and `gemini-*` -> `@ai-sdk/google` (`/v1beta/models/...`, `x-goog-api-key`)
+- Other vendors (`deepseek/*`, `x-ai/*`, `meta-llama/*`, `qwen/*`, `moonshotai/*`, etc.) -> `@ai-sdk/openai-compatible` (`/v1/chat/completions`, `Authorization: Bearer`)
+
+If a model only advertises a subset of protocols, the plugin picks from what the catalog actually lists. Models with only non-chat endpoints (such as embeddings) are skipped, and `system_one` models are marked with `decides: true`.
+
+On each request, the fetch wrapper normalizes the authentication header and `/v1` vs `/v1beta` path prefix according to the request path so secondary `also` protocols work without body edits.
+
+## Usage
+
+`auth.usage` reads `GET /v1/key` (through the Gray app for a Local Client account) to report remaining USD credits, optional spend-limit windows (daily, weekly, monthly, or lifetime), 30-day spend, and quick links to the credits and activity pages in Gray Console.
+
+## Routing
+
+The plugin sets no routing of its own: no routing mode, no routing switches, and no `x-gray-routing` or `x-gray-routing-params` header. Gray Local sets routing per session when it runs (see below); without it, the defaults set on the Gray key in Gray Console apply. A request that carries its own `x-gray-routing` or `x-gray-routing-params` header sends it on as it came. Request bodies are never modified.
+
+## Local Client accounts
+
+A Local Client account sends nothing straight to Gray, and its stand-in credential (`gray-local-client`) never leaves the plugin: each request goes to the Gray app's proxy with the app's local token in its place, and a Gray key never goes to the Gray app's ports. The model list (`GET /v1/models`) and the balance card (`GET /v1/key`) are read through the Gray app the same way, so the live USD balance shows in this mode too.
+
+When the Gray app is not running or has no Gray API key, requests are refused with `503 gray_local_unavailable` and nothing is sent, whatever the two switches below say: the account has no key to fall back to. The model list keeps the last one read, and the balance card says what is wrong without signing the account out. When Gray refuses the Gray app's own key, the card says to update the key in the Gray app.
+
+## Gray Local for API Key accounts
+
+When Gray Local (the local Gray client, `~/.gray-local`) runs on this machine and has a Gray key, each request aimed at the account's Gray origin goes to its local proxy instead, with the client's local token in place of the key. The client sets routing per session (it names the session from Magpie's `x-magpie-session`). When the client is not running, requests go straight to Gray as above. An account set to a Gray address (Gray's default included) goes through the client only when the client forwards to the same address, its path compared as the client's proxy joins it to a request's; otherwise its requests go straight there, and the plugin says why once, naming addresses by origin only. An account with no address set goes through the client wherever it forwards.
+
+The plugin first asks the client's console for its page, with no credential, and goes on only when the page carries the console token found in `tokens.json`; then, with that token and on the connection the page came on only, `/api/overview` must say the proxy is listening and name the proxy token in `tokens.json`. Requests to the client go over a direct loopback connection, past Magpie's per-account proxy and any environment proxy, and a redirect from it ends the request with `502 gray_api_redirected`. Magpie's own `x-magpie-*` headers (working directory, Git repository, session and the rest), which Magpie's host takes off every request it carries, are taken off here too; the session's two, `x-magpie-session` and `x-magpie-subagent`, go only to a client whose routing takes them off before it forwards.
+
+The Gray key never goes to one of the client's own addresses, which are this machine (`localhost`, `127.0.0.0/8`, `::1`, `::ffff:127.0.0.1` and the rest of its forms) on one of the client's ports: the defaults, those `config.toml` and `daemon.pid` name now, and every port the client was confirmed on, which the plugin keeps in `$XDG_STATE_HOME/gray-magpie/local-ports` (else `~/.local/state/gray-magpie/local-ports`) after the client exits or moves its data directory. When the plugin cannot write that record, every port of this machine counts as the client's. An account or model set to one goes through the client with its token, or is refused, and the key is checked and the model list read at the account's address at Gray. A Gray gateway run locally on another port keeps its own address.
+
+For an API Key account, two switches decide it, in the plugin options (`preferLocal`, `strictLocal`) or Magpie's panel (`prefer_local`, `strict_local`): **Use Gray app** (on by default) and **Require Gray app** (off by default), which refuses a request with `503 gray_local_unavailable` and sends nothing when the client cannot take it, including a request a model aims at another address and every request of an account whose stored sign-in the plugin cannot read. `localDataDir` (or `GRAY_LOCAL_DATA_DIR`) points at another data directory.
+
+When Gray Local is installed on this machine, the plugin also exposes the `gray_request_reveal` tool under Magpie so agents can ask the local user to reveal a redacted placeholder. Enable **Send requests unmasked** on Gray (`magpie provider set gray unmasked=yes`) when using Gray Local so Magpie does not mask requests twice.
+
+## Gray S0R Small (Magpie Privacy local model)
+
+The plugin registers `magpie.privacyModels` (`src/s0r-serve.mjs`) and a lightweight **Settings → Plugins** panel (`panel/index.html`, served on `127.0.0.1:5328`, configurable via `s0rPort` or `0` to disable).
+
+1. Open **Magpie → Settings → Plugins** and click **Install** next to **Gray S0R Small** (reuses `~/.gray-local/models/s0r` if present, otherwise downloads and verifies `gray-ai/s0r-small` from Hugging Face with `hf-mirror.com` fallback).
+2. Switch to **Settings → Privacy → Local model** and pick **Gray S0R Small**.
+
+When Gray Local is actively running with privacy enabled, Magpie-side S0R registration is deferred automatically to avoid running two local models at once.
+
+## Install locally
+
+From the root of a clone of this repository:
+
+```sh
+magpie plugin add .
+magpie plugin login gray
+```
+
+## Optional plugin JSON config
+
+Override the Gray origin:
+
+```sh
+magpie plugin options gray '{"origin":"https://staging.gray.example"}'
+```
+
+## Zero-install deep link (Magpie custom provider)
+
+To add Gray in Magpie without installing the plugin, open:
+
+```text
+https://usemagpie.ai/import#name=Gray&id=gray&chat=https://api.gray.ai/v1&responses=https://api.gray.ai/v1&anthropic=https://api.gray.ai&gemini=https://api.gray.ai/v1beta&balance=https://api.gray.ai/v1/key&balance_path=$%20data.balance&website=https://gray.ai&keys=https://gray.ai/%23/app/keys
+```
+
+## Run tests
+
+```sh
+npm test
+```
+
+## License
+
+MIT

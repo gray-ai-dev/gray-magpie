@@ -1,0 +1,61 @@
+{
+  "name": "@gray/magpie",
+  "version": "0.1.0",
+  "description": "Gray (gray.ai) for Magpie and OpenCode: sign in with a Gray API key or through the Gray Local Client, live USD balance, multi-protocol relaying, and routing managed by the Gray client or your Gray key",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "local.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "panel/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "gray"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gray-ai-dev/gray-magpie.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test index.test.mjs local.test.mjs s0r.test.mjs"
+  },
+  "magpie": {
+    "name": "Gray",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMTcgMTQ4IDE0OCI+CiAgPHN0eWxlPnBhdGh7ZmlsbDojMWExZjFlfUBtZWRpYShwcmVmZXJzLWNvbG9yLXNjaGVtZTpkYXJrKXtwYXRoe2ZpbGw6I2YyZjRmM319PC9zdHlsZT4KICA8cGF0aCBkPSJNMCAyMS4wODQ2QzAgMTguODI4NyAxLjgyODc0IDE3IDQuMDg0NiAxN0g1Ni44NTY2QzU5LjExMjQgMTcgNjAuOTQxMiAxOC44Mjg3IDYwLjk0MTIgMjEuMDg0NlYxNjAuOTE1QzYwLjk0MTIgMTYzLjE3MSA1OS4xMTI0IDE2NSA1Ni44NTY2IDE2NUg0LjA4NDZDMS44Mjg3NCAxNjUgMCAxNjMuMTcxIDAgMTYwLjkxNVYyMS4wODQ2Wk03MS44MjM1IDIxLjA4NDZDNzEuODIzNSAxOC44Mjg3IDczLjY1MjMgMTcgNzUuOTA4MSAxN0g4Ny4zMjcyQzg5LjU4MyAxNyA5MS40MTE4IDE4LjgyODcgOTEuNDExOCAyMS4wODQ2VjUxLjgyMzVDOTEuNDExOCA1My4wMjU2IDkwLjQzNzMgNTQgODkuMjM1MyA1NEM4OC4wMzMzIDU0IDg3LjA1ODggNTQuOTc0NCA4Ny4wNTg4IDU2LjE3NjVWMTI1LjgyNEM4Ny4wNTg4IDEyNy4wMjYgODguMDMzMyAxMjggODkuMjM1MyAxMjhDOTAuNDM3MyAxMjggOTEuNDExOCAxMjguOTc0IDkxLjQxMTggMTMwLjE3NlYxNjAuOTE1QzkxLjQxMTggMTYzLjE3MSA4OS41ODMgMTY1IDg3LjMyNzIgMTY1SDc1LjkwODFDNzMuNjUyMyAxNjUgNzEuODIzNSAxNjMuMTcxIDcxLjgyMzUgMTYwLjkxNVYxMzAuMTc2QzcxLjgyMzUgMTI4Ljk3NCA3Mi43OTggMTI4IDc0IDEyOEM3NS4yMDIgMTI4IDc2LjE3NjUgMTI3LjAyNiA3Ni4xNzY1IDEyNS44MjRWNTYuMTc2NUM3Ni4xNzY1IDU0Ljk3NDQgNzUuMjAyIDU0IDc0IDU0QzcyLjc5OCA1NCA3MS44MjM1IDUzLjAyNTYgNzEuODIzNSA1MS44MjM1VjIxLjA4NDZaTTEwNC40NzEgMjEuMDg0NkMxMDQuNDcxIDE4LjgyODcgMTA2LjI5OSAxNyAxMDguNTU1IDE3SDExNS42MjFDMTE3Ljg3NyAxNyAxMTkuNzA2IDE4LjgyODcgMTE5LjcwNiAyMS4wODQ2VjUxLjgyMzVDMTE5LjcwNiA1My4wMjU2IDExOC43MzEgNTQgMTE3LjUyOSA1NEMxMTYuMzI3IDU0IDExNS4zNTMgNTQuOTc0NCAxMTUuMzUzIDU2LjE3NjVWMTI1LjgyNEMxMTUuMzUzIDEyNy4wMjYgMTE2LjMyNyAxMjggMTE3LjUyOSAxMjhDMTE4LjczMSAxMjggMTE5LjcwNiAxMjguOTc0IDExOS43MDYgMTMwLjE3NlYxNjAuOTE1QzExOS43MDYgMTYzLjE3MSAxMTcuODc3IDE2NSAxMTUuNjIxIDE2NUgxMDguNTU1QzEwNi4yOTkgMTY1IDEwNC40NzEgMTYzLjE3MSAxMDQuNDcxIDE2MC45MTVWMTMwLjE3NkMxMDQuNDcxIDEyOC45NzQgMTA1LjQ0NSAxMjggMTA2LjY0NyAxMjhDMTA3Ljg0OSAxMjggMTA4LjgyNCAxMjcuMDI2IDEwOC44MjQgMTI1LjgyNFY1Ni4xNzY1QzEwOC44MjQgNTQuOTc0NCAxMDcuODQ5IDU0IDEwNi42NDcgNTRDMTA1LjQ0NSA1NCAxMDQuNDcxIDUzLjAyNTYgMTA0LjQ3MSA1MS44MjM1VjIxLjA4NDZaTTEzNy4xMTggMjEuMDg0NkMxMzcuMTE4IDE4LjgyODcgMTM4Ljk0NiAxNyAxNDEuMjAyIDE3SDE0My45MTVDMTQ2LjE3MSAxNyAxNDggMTguODI4NyAxNDggMjEuMDg0NlY0OS45MTU0QzE0OCA1Mi4xNzEzIDE0Ni4xNzEgNTQgMTQzLjkxNSA1NEgxNDEuMjAyQzEzOC45NDYgNTQgMTM3LjExOCA1Mi4xNzEzIDEzNy4xMTggNDkuOTE1NFYyMS4wODQ2Wk0xMzcuMTE4IDEwOC4xNDNDMTM3LjExOCAxMDUuODg4IDEzOC45NDYgMTA0LjA1OSAxNDEuMjAyIDEwNC4wNTlIMTQzLjkxNUMxNDYuMTcxIDEwNC4wNTkgMTQ4IDEwNS44ODggMTQ4IDEwOC4xNDNWMTYwLjkxNUMxNDggMTYzLjE3MSAxNDYuMTcxIDE2NSAxNDMuOTE1IDE2NUgxNDEuMjAyQzEzOC45NDYgMTY1IDEzNy4xMTggMTYzLjE3MSAxMzcuMTE4IDE2MC45MTVWMTA4LjE0M1oiLz4KPC9zdmc+Cg==",
+    "maxConcurrency": 16,
+    "panels": [
+      {
+        "slot": "settings",
+        "file": "panel/index.html",
+        "title": "Gray S0R Small",
+        "titles": {
+          "zh": "Gray S0R Small"
+        }
+      }
+    ],
+    "privacyModels": {
+      "command": "node",
+      "args": ["src/s0r-serve.mjs"]
+    },
+    "summary": {
+      "en": "Gray (gray.ai) confidential multi-model API. Sign in with a Gray API key or through the Gray Local Client; see your live USD balance and spend limits; requests relay natively over every protocol. Routing is managed by the Gray client or your Gray key.",
+      "zh": "Gray（gray.ai）机密多模型 API。用 Gray API 密钥或本地 Gray 客户端登录；实时显示美元余额与限额；各协议原生转发。路由由 Gray 客户端或你的 Gray 密钥管理。"
+    }
+  }
+}
