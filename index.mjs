@@ -17,7 +17,7 @@ import { DEFAULT_S0R_PANEL_PORT, startS0rPanelService } from "./src/s0r-panel-se
 import { createS0rCoordinator } from "./src/s0r-privacy.mjs"
 import pkg from "./package.json" with { type: "json" }
 
-const MAGPIE_PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]{1,24}_[a-z0-9]{6,}\}\}/
+const MAGPIE_PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]{1,24}_[2-7a-z]{8}\}\}/
 let s0rService = null
 let currentS0r = null
 
@@ -39,16 +39,25 @@ const WIRE = {
   open_ai_chat: "@ai-sdk/openai-compatible",
 }
 
-// Fallback protocol order per model vendor family.
-// Gray's confidential entry translates text APIs across protocols and advertises
-// every reachable protocol in /v1/models endpoints, so preferring each vendor's
-// native protocol avoids unnecessary cross-protocol translation while keeping
-// the other advertised protocols available in m.also.
+const TEXT_GENERATION_PROTOCOLS = Object.keys(WIRE)
+
+// Native protocol order per model vendor family.
+// When a model advertises multiple native protocols, this sets primary vs m.also;
+// when an older catalog expands every text model to all four text protocols without
+// `translated` flags on `endpoints[]`, VENDOR_NATIVE_PROTOCOLS narrows it back to
+// native protocols so Magpie translates cross-protocol requests locally.
 const VENDOR_PROTOCOL_PRIORITY = {
   anthropic: ["anthropic_messages", "open_ai_responses", "gemini", "open_ai_chat"],
   openai: ["open_ai_responses", "open_ai_chat", "anthropic_messages", "gemini"],
   google: ["gemini", "open_ai_chat", "open_ai_responses", "anthropic_messages"],
   default: ["open_ai_chat", "open_ai_responses", "anthropic_messages", "gemini"],
+}
+
+const VENDOR_NATIVE_PROTOCOLS = {
+  anthropic: ["anthropic_messages"],
+  openai: ["open_ai_responses", "open_ai_chat"],
+  google: ["gemini"],
+  default: ["open_ai_chat"],
 }
 
 const MESSAGES_PATH = /\/messages(\/count_tokens)?\/?$/
@@ -400,7 +409,7 @@ function redirected(status, who = "Gray Local") {
  * new Request(url, req), which takes the Request's body as a stream before init applies and so
  * fails on a keepalive Request.
  */
-async function requestInit(req, given, headers) {
+async function requestInit(req, given, headers, { replayable = false } = {}) {
   const init = Object.fromEntries(Object.entries(given).filter(([, value]) => value !== undefined))
   const sent = {
     method: req.method,
@@ -418,12 +427,33 @@ async function requestInit(req, given, headers) {
   }
   if (init.body !== undefined && init.body !== null) sent.duplex = init.duplex ?? "half"
   else if (req.body === null) delete sent.body
-  else if (sent.keepalive) sent.body = await req.arrayBuffer()
+  else if (sent.keepalive || replayable) sent.body = new Blob([await req.arrayBuffer()])
   else {
     sent.body = req.body
     sent.duplex = "half"
   }
   return sent
+}
+
+/**
+ * A request sent on by globalThis.fetch (so Magpie's per-account proxy wrapper applies) to `url`,
+ * with the headers `h`, and `extra` over its init: a Request as it is when `url` is its own,
+ * else rebuilt there (requestInit, buffering the body when redirects may be followed so a 307/308
+ * can replay it).
+ */
+async function sendOn(url, req, init, h, extra = {}) {
+  if (!req) return globalThis.fetch(url, { ...init, headers: h, ...extra })
+  if (url === req.url) return globalThis.fetch(req, { ...init, headers: h, ...extra })
+  const merged = { ...init, ...extra }
+  return globalThis.fetch(url, await requestInit(req, merged, h, { replayable: (merged.redirect ?? req.redirect) !== "manual" }))
+}
+
+/** A request sent on to Gray's address (sendOn), which follows no redirect: one ends it with 502. */
+async function sendToGray(url, req, init, h) {
+  const res = await sendOn(url, req, init, h, { redirect: "manual" })
+  if (!isRedirect(res)) return res
+  res.body?.cancel().catch(() => {})
+  return redirected(res.status, "Gray")
 }
 
 // ---- Model catalog mapping (GET /v1/models -> OpenCode/Magpie models) --------
@@ -482,46 +512,83 @@ function dateFromUnix(seconds) {
   return Number.isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10)
 }
 
-function preferredProtocols(id) {
+function vendorFamily(id) {
   const lower = text(id).toLowerCase()
   if (lower.startsWith("anthropic/") || /^claude(?:-|$)/.test(lower)) {
-    return VENDOR_PROTOCOL_PRIORITY.anthropic
+    return "anthropic"
   }
-  if (lower.startsWith("openai/")) {
-    return VENDOR_PROTOCOL_PRIORITY.openai
+  if (lower.startsWith("openai/") && !lower.startsWith("openai/gpt-oss")) {
+    return "openai"
   }
   if (lower.startsWith("google/") || /^(?:[^/]+\/)?gemini(?:-|$)/.test(lower)) {
-    return VENDOR_PROTOCOL_PRIORITY.google
+    return "google"
   }
-  return VENDOR_PROTOCOL_PRIORITY.default
+  return "default"
+}
+
+function preferredProtocols(id) {
+  return VENDOR_PROTOCOL_PRIORITY[vendorFamily(id)]
 }
 
 function protocolsOfModel(m) {
-  const seen = new Set()
+  const all = new Set()
+  const native = new Set()
+  const endpoints = Array.isArray(m?.endpoints) ? m.endpoints : null
   const declared =
-    Array.isArray(m?.endpoints) ||
+    endpoints !== null ||
     Array.isArray(m?.supported_protocols) ||
     Array.isArray(m?.protocols)
-  for (const ep of Array.isArray(m?.endpoints) ? m.endpoints : []) {
-    const p = text(ep?.protocol)
-    if (p) seen.add(p)
+  let hasTranslatedFlag = false
+
+  if (endpoints) {
+    for (const ep of endpoints) {
+      if (typeof ep?.translated === "boolean") hasTranslatedFlag = true
+      const p = text(ep?.protocol)
+      if (!p) continue
+      all.add(p)
+      if (ep?.translated !== true) native.add(p)
+    }
   }
   for (const list of [m?.supported_protocols, m?.protocols]) {
     for (const item of Array.isArray(list) ? list : []) {
       const p = text(item)
-      if (p) seen.add(p)
+      if (!p) continue
+      all.add(p)
+      if (!hasTranslatedFlag) native.add(p)
     }
   }
-  return { declared, set: seen }
+  return { declared, all, native, hasTranslatedFlag }
+}
+
+function selectGenerationProtocols(id, { declared, all, native, hasTranslatedFlag }) {
+  const family = vendorFamily(id)
+  const order = VENDOR_PROTOCOL_PRIORITY[family]
+  if (!declared) return [order[0]]
+
+  const allGen = order.filter((p) => all.has(p))
+  if (hasTranslatedFlag) {
+    const nativeGen = order.filter((p) => native.has(p))
+    if (nativeGen.length > 0) return nativeGen
+    return all.has("system_one") ? [] : allGen
+  }
+
+  // Compatibility with older catalogs without `translated` flags on `endpoints[]`:
+  // when the catalog expands every text model to all four text generation protocols
+  // without marking translated entries, expose only the vendor family's native
+  // protocol(s) so Magpie translates cross-protocol clients locally.
+  if (TEXT_GENERATION_PROTOCOLS.every((p) => all.has(p))) {
+    return VENDOR_NATIVE_PROTOCOLS[family]
+  }
+
+  return allGen
 }
 
 function mapModel(m, origin) {
   const id = text(m?.id)
   if (!id) return null
-  const { declared, set: protocols } = protocolsOfModel(m)
-  const decides = protocols.has("system_one")
-  const order = preferredProtocols(id)
-  const genProtocols = declared ? order.filter((p) => protocols.has(p)) : [order[0]]
+  const proto = protocolsOfModel(m)
+  const decides = proto.all.has("system_one")
+  const genProtocols = selectGenerationProtocols(id, proto)
   if (genProtocols.length === 0 && !decides) return null
 
   const primaryProtocol = genProtocols[0] ?? "open_ai_chat"
@@ -664,58 +731,156 @@ function formatUsage(data, { auth, cardActions } = {}) {
 
 // ---- Request fetch wrapper (protocol auth + Gemini /v1beta + routing headers) -
 
-// Magpie's own headers, for the plugin to read and never for Gray (Magpie's host takes its known
-// set off globalThis.fetch, and the plugin drops the whole x-magpie-* prefix itself on every
-// outgoing request). Gray Local names a session from these two, and gets them only when it takes
-// them off before it forwards.
+// ---- What a request carries out, by where it goes ----------------------------
+//
+// Where a request goes decides what it loses on the way out (outgoing), whichever transport sends
+// it: an account's Gray key (createGrayFetch), an account with no key the plugin can read
+// (createUnsignedFetch), or a Local Client account (createLocalOnlyFetch, through the client only).
+//
+//   Gray, directly
+//     headers   every x-magpie-*; Gray's local-only ids; every foreign credential
+//     query     every credential parameter
+//     redirect  never followed: the request ends with 502
+//   Gray, through the local client
+//     headers   every x-magpie-* but the three the client reads, which go to a client that takes
+//               Magpie's headers off; every foreign credential; Gray's local-only ids but for a
+//               client that takes them off itself
+//     query     every credential parameter
+//     redirect  never followed: the request ends with 502
+//   A model's own address
+//     headers   every x-magpie-*; Gray's local-only ids; the names that are never the host's; any
+//               auth or credential header that holds Gray's key
+//     query     a credential parameter that holds Gray's key
+//     redirect  followed as the host asked
+//
+// - x-magpie-*: Magpie's own headers, for the plugin to read (Magpie's host takes them off every
+//   fetch it carries; Gray Local's transport is not one). The client names a session from three of
+//   them: the session's two and the agent that sent the request (MAGPIE_SESSION_HEADERS).
+// - Gray's local-only ids (LOCAL_ONLY_HEADERS): what gray dsh's DeepSeek Harness plugin and Gray's
+//   Pi package put on an agent's requests for the client. A client whose overview says whether its
+//   routing is on takes them off before it forwards (dropsLocalIds); an older one would send them
+//   on, and gets none.
+// - A foreign credential: a name that is never the host's (NEVER_THE_HOSTS: other vendors' account,
+//   organisation and workspace selectors and tokens, and the assertion Cloudflare Access adds on the
+//   way into Magpie), or a header named as a credential (credentialName). The protocol's own auth
+//   header (AUTH_HEADERS) is not one: on Gray's exits the plugin puts Gray's key or the client's
+//   token there, and without a key it goes as the host set it.
+// - A credential parameter (CREDENTIAL_PARAMS): key, api_key or access_token, in any case.
+//
+// At a model's own address the host may have set that address's own credential, in a header or in
+// the query, and nothing tells it from one the agent's request carried: only the names that are
+// never the host's, and Gray's own key, are taken off there. The filter is a list by name: a
+// credential under a name it does not know passes. A parameter is cut out of the query as written,
+// and every other byte of the query stays as it was sent.
+const TO_GRAY = "gray"
+const TO_CLIENT = "client"
+const TO_MODEL = "model"
+
 const MAGPIE_PREFIX = "x-magpie-"
-const MAGPIE_SESSION_HEADERS = new Set(["x-magpie-session", "x-magpie-subagent"])
-
-function dropMagpieHeaders(headers, keepSession) {
-  for (const name of [...headers.keys()]) {
-    if (name.startsWith(MAGPIE_PREFIX) && !(keepSession && MAGPIE_SESSION_HEADERS.has(name))) headers.delete(name)
-  }
-}
-
-// Credentials and account identities of other vendors that a passthrough request may still carry
-// (Magpie's RequestHeaderPassable keeps back Authorization, x-api-key, x-goog-api-key, api-key,
-// Cookie and Proxy-*, but lets vendor-specific account, org and attestation headers reach the
-// plugin). Dropped before Gray, on both direct and Gray Local requests.
-const FOREIGN_AUTH_HEADERS = new Set([
-  "api-key",
-  "cookie",
-  "proxy-authorization",
+const MAGPIE_SESSION_HEADERS = new Set(["x-magpie-session", "x-magpie-subagent", "x-magpie-caller-agent"])
+const LOCAL_ONLY_HEADERS = new Set(["x-pi-agent-id", "x-pi-parent-id", "x-dsh-agent-id", "x-dsh-parent-id", "x-dsh-fork"])
+const NEVER_THE_HOSTS = new Set([
   "chatgpt-account-id",
   "x-oai-attestation",
   "openai-organization",
   "openai-project",
   "anthropic-organization-id",
   "x-goog-user-project",
-  "x-auth-token",
+  "x-opencode-org-id",
+  "x-dashscope-workspace",
   "ocp-apim-subscription-key",
+  "x-auth-token",
   "x-amz-security-token",
   "x-github-token",
   "copilot-session-token",
+  "x-xai-token-auth",
+  "cf-access-jwt-assertion",
 ])
+const credentialName = (name) =>
+  name === "cookie" || name === "api-key" || name === "apikey" || name.startsWith("cf-access-") || name.includes("authorization") || /-(?:api-key|token|secret)$/.test(name)
+const CREDENTIAL_PARAMS = new Set(["key", "api_key", "access_token"])
 
-function dropForeignAuthHeaders(headers) {
-  for (const name of [...headers.keys()]) {
-    if (FOREIGN_AUTH_HEADERS.has(name) || name.includes("authorization") || name.endsWith("-api-key")) {
-      headers.delete(name)
-    }
+/**
+ * Takes off `h` what a request may not carry to `to` (TO_GRAY, TO_CLIENT or TO_MODEL, as the table
+ * above says), and gives `url` without the query parameters it may not carry there. `key`: the
+ * account's Gray key, when it has one. `keepSession`: the client takes Magpie's headers off before
+ * it forwards, so the three it reads go to it. `keepLocalIds`: the client takes Gray's local-only
+ * ids off before it forwards, so they go to it.
+ */
+function outgoing(to, url, h, { key = "", keepSession = false, keepLocalIds = false } = {}) {
+  const holdsKey = (value) => key !== "" && value.includes(key)
+  const removed = (name) => {
+    if (name.startsWith(MAGPIE_PREFIX)) return !(to === TO_CLIENT && keepSession && MAGPIE_SESSION_HEADERS.has(name))
+    if (LOCAL_ONLY_HEADERS.has(name)) return !(to === TO_CLIENT && keepLocalIds)
+    if (NEVER_THE_HOSTS.has(name)) return true
+    if (AUTH_HEADERS.includes(name)) return to === TO_MODEL && holdsKey(h.get(name))
+    return credentialName(name) && (to !== TO_MODEL || holdsKey(h.get(name)))
   }
+  for (const name of [...h.keys()]) if (removed(name)) h.delete(name)
+  return withoutParams(url, (name, value) => CREDENTIAL_PARAMS.has(name) && (to !== TO_MODEL || holdsKey(value)))
 }
 
-// The members of a RequestInit that a Request given as init holds as getters, not as properties
-// of its own (Fetch reads both alike).
+/**
+ * `url` with the query parameters `cut(name, value)` picks cut out of its query as written: every
+ * other byte of the query stays as it came. When any parameter is cut, the origin and path are
+ * serialized through URL so removing the last parameter cannot expose trailing path whitespace
+ * that changes what Fetch parses. A name is read decoded and in lower case, a value decoded.
+ */
+function withoutParams(given, cut) {
+  let parsed = null
+  try {
+    parsed = new URL(given)
+  } catch {
+    // Unparseable URL: fall back to raw string slicing below.
+  }
+  let query, head, tail
+  if (parsed) {
+    if (!parsed.search) return given
+    query = parsed.search.slice(1)
+    tail = parsed.hash
+    parsed.search = ""
+    parsed.hash = ""
+    head = parsed.toString()
+  } else {
+    const url = given.replace(/[\t\n\r]/g, "")
+    const hash = url.indexOf("#")
+    const start = url.indexOf("?")
+    if (start < 0 || (hash >= 0 && hash < start)) return url
+    const end = hash < 0 ? url.length : hash
+    query = url.slice(start + 1, end)
+    head = url.slice(0, start)
+    tail = url.slice(end)
+  }
+  const pairs = query.split("&")
+  const kept = pairs.filter((pair) => {
+    const eq = pair.indexOf("=")
+    return !cut(decoded(eq < 0 ? pair : pair.slice(0, eq)).toLowerCase(), eq < 0 ? "" : decoded(pair.slice(eq + 1)))
+  })
+  if (kept.length === pairs.length) return given
+  return `${head}${kept.length > 0 ? `?${kept.join("&")}` : ""}${tail}`
+}
+
+function decoded(part) {
+  return new URLSearchParams(`k=${part}`).get("k") ?? part
+}
+
+// The members of a RequestInit, which Fetch reads alike whether an init holds them as its own,
+// inherits them, or (a Request given as init) holds them as getters.
 const REQUEST_INIT_MEMBERS = ["method", "headers", "body", "referrer", "referrerPolicy", "mode", "credentials", "cache", "redirect", "integrity", "keepalive", "signal", "duplex"]
 
-/** A fetch's init as Fetch reads it: its own members, and a Request's getters when init is one. */
+/**
+ * A fetch's init as Fetch reads it: its own members, and each member of a RequestInit it holds,
+ * own, inherited or a Request's getter, each read once.
+ */
 function initOf(init) {
-  const out = { ...init }
-  if (!(init instanceof Request)) return out
-  for (const name of REQUEST_INIT_MEMBERS) if (init[name] !== undefined) out[name] = init[name]
-  if (out.body) out.duplex ??= "half"
+  if (init === null || typeof init !== "object") return { ...init }
+  const out = {}
+  for (const name of Object.keys(init)) if (!REQUEST_INIT_MEMBERS.includes(name)) out[name] = init[name]
+  for (const name of REQUEST_INIT_MEMBERS) {
+    const value = init[name]
+    if (value !== undefined) out[name] = value
+  }
+  if (init instanceof Request && out.body) out.duplex ??= "half"
   return out
 }
 
@@ -765,19 +930,18 @@ function setCredential(h, pathname, credential) {
 /**
  * A request sent through the client found running (`through`), its address on the client's proxy
  * with `base`'s path taken off. The client's token stands in for any key, which the client swaps for
- * its own; it sets routing per session. A request's own routing header goes as it came; Magpie's go
- * only as far as the client takes them. Sent over a direct loopback connection (loopbackFetch),
+ * its own; it sets routing per session. A request's own routing header goes as it came; what else
+ * it carries is outgoing's (TO_CLIENT). Sent over a direct loopback connection (loopbackFetch),
  * never following a redirect.
  */
 async function sendThroughLocal({ url, pathname, req, init, h, through, base, local, notify }) {
   if (typeof init.body === "string" && MAGPIE_PLACEHOLDER_RE.test(init.body)) {
     notify?.("Magpie redaction is active on Gray; enable 'Send requests unmasked' (magpie provider set gray unmasked=yes) to avoid double-masking.")
   }
-  dropForeignAuthHeaders(h)
+  const sent = outgoing(TO_CLIENT, url, h, { keepSession: through.dropsMagpieHeaders === true, keepLocalIds: through.dropsLocalIds === true })
   setCredential(h, pathname, through.localProxyToken)
   h.delete("host")
-  dropMagpieHeaders(h, through.dropsMagpieHeaders === true)
-  const target = rewriteLocalUrl(url, through.proxyBaseUrl, base)
+  const target = rewriteLocalUrl(sent, through.proxyBaseUrl, base)
   try {
     const res = await loopbackFetch(target, req ? await requestInit(req, init, h) : { ...init, headers: h })
     if (!isRedirect(res)) return res
@@ -787,21 +951,6 @@ async function sendThroughLocal({ url, pathname, req, init, h, through, base, lo
     // the client stopped since it was found: the next request asks again
     local.forget()
     throw error
-  }
-}
-
-function stripKeyFromQuery(url, key) {
-  try {
-    const u = new URL(url)
-    const entries = [...u.searchParams.entries()]
-    const kept = entries.filter(
-      ([name, value]) => !((name.toLowerCase() === "key" || name.toLowerCase() === "api_key") && value.includes(key)),
-    )
-    if (kept.length === entries.length) return url
-    u.search = new URLSearchParams(kept).toString()
-    return u.toString()
-  } catch {
-    return url
   }
 }
 
@@ -827,30 +976,16 @@ function createGrayFetch({ key, pluginOptions, getLiveOptions, origin, remote = 
       if (route.through) return sendThroughLocal({ url, pathname, req, init, h, through: route.through, base: route.base, local, notify })
     }
 
-    // Straight to the address. Always call globalThis.fetch dynamically so Magpie's per-account proxy
-    // wrapper applies. Any other address (a model's own) gets no Gray key, and loses any auth header
-    // or query parameter carrying it (an SDK may have set its apiKey there): the request goes as the
-    // host made it.
-    dropMagpieHeaders(h, false)
-    if (!underOrigin(url, remote)) {
-      for (const name of AUTH_HEADERS) if (h.get(name)?.includes(key)) h.delete(name)
-      const cleanUrl = stripKeyFromQuery(url, key)
-      if (req) return cleanUrl === req.url ? globalThis.fetch(req, { ...init, headers: h }) : globalThis.fetch(cleanUrl, await requestInit(req, init, h))
-      return globalThis.fetch(cleanUrl, { ...init, headers: h })
-    }
+    // Straight to the address (sendOn calls globalThis.fetch, so Magpie's per-account proxy wrapper
+    // applies). Any other address (a model's own) gets no Gray key, whether an SDK set it in a header
+    // or the query (outgoing, TO_MODEL): the request goes as the host made it otherwise.
+    if (!underOrigin(url, remote)) return sendOn(outgoing(TO_MODEL, url, h, { key }), req, init, h)
 
     // The account's address at Gray, where the key's own routing defaults apply, or the request's
     // own header. A redirect is never followed: the key, in whichever header, would go along.
-    dropForeignAuthHeaders(h)
+    const sent = outgoing(TO_GRAY, url, h, { key })
     setCredential(h, pathname, key)
-    const res = req
-      ? url === req.url
-        ? await globalThis.fetch(req, { ...init, headers: h, redirect: "manual" })
-        : await globalThis.fetch(url, { ...(await requestInit(req, init, h)), redirect: "manual" })
-      : await globalThis.fetch(url, { ...init, headers: h, redirect: "manual" })
-    if (!isRedirect(res)) return res
-    res.body?.cancel().catch(() => {})
-    return redirected(res.status, "Gray")
+    return sendToGray(sent, req, init, h)
   }
 }
 
@@ -901,17 +1036,23 @@ function createAuthFailedFetch() {
 /**
  * The fetch of an account with no Gray key the plugin can use (a stored sign-in it cannot read):
  * with Gray Local required nothing is sent, nor is anything sent to one of Gray Local's own
- * addresses; otherwise the request goes as the host made it, as before. Returned whenever the
- * loader runs, so that the host, and OpenCode's adapter, never pick their own transport for it.
+ * addresses; otherwise the request goes as the host made it, with the host's credential, less what
+ * its destination may not get (outgoing): the account's address at Gray (`remote`), or a model's
+ * own. Returned whenever the loader runs, so that the host, and OpenCode's adapter, never pick
+ * their own transport for it.
  */
-function createUnsignedFetch({ pluginOptions, getLiveOptions, local }) {
-  return async (input, init) => {
-    const url = input instanceof Request ? input.url : String(input)
+function createUnsignedFetch({ pluginOptions, getLiveOptions, local, remote }) {
+  return async (input, given) => {
+    const init = initOf(given)
+    const req = input instanceof Request ? input : null
+    const url = req ? req.url : String(input)
     if (local.owns(url)) return localUnavailable("This Gray account has no key the plugin can read, and Gray Local's own address takes none: sign in to Gray again.")
     if (localSwitches(pluginOptions, getLiveOptions()).strictLocal) {
       return localUnavailable("Gray Local is required, and this Gray account's stored sign-in cannot be read: sign in to Gray again.")
     }
-    return globalThis.fetch(input, init)
+    const h = new Headers(init.headers ?? req?.headers)
+    if (!underOrigin(url, remote)) return sendOn(outgoing(TO_MODEL, url, h), req, init, h)
+    return sendToGray(outgoing(TO_GRAY, url, h), req, init, h)
   }
 }
 
@@ -922,7 +1063,11 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
   const defaultOrigin = resolveOrigin(pluginOptions, null)
   const consoleOrigin = resolveConsoleOrigin(pluginOptions)
   const localDataDir = text(pluginOptions?.localDataDir) || undefined
-  const local = createLocalFinder({ dataDir: localDataDir })
+  const local = createLocalFinder({
+    dataDir: localDataDir,
+    ...(pluginOptions?.localNow ? { now: pluginOptions.localNow } : {}),
+    ...(pluginOptions?.localTimers ? { timers: pluginOptions.localTimers } : {}),
+  })
   const rawS0rPort = pluginOptions?.s0rPort
   const parsedS0rPort = rawS0rPort === undefined || rawS0rPort === null || String(rawS0rPort).trim() === "" ? DEFAULT_S0R_PANEL_PORT : Number(rawS0rPort)
   const s0rPort = Number.isInteger(parsedS0rPort) && parsedS0rPort >= 0 && parsedS0rPort <= 65535 ? parsedS0rPort : DEFAULT_S0R_PANEL_PORT
@@ -1113,7 +1258,7 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
                 required: ["placeholderToken", "reason"],
               },
               async execute(args, ctx) {
-                return executeRevealRequest(args, { dataDir: localDataDir, signal: ctx?.signal })
+                return executeRevealRequest(args, { dataDir: localDataDir, signal: ctx?.signal ?? ctx?.abort })
               },
             },
           },
@@ -1198,7 +1343,10 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
           return { baseURL: `${origin}/v1`, apiKey: LOCAL_SENTINEL_KEY, fetch: createLocalOnlyFetch({ origin, remote, pinned, local, notify }) }
         }
         const key = resolveKey(auth)
-        if (!key) return { fetch: createUnsignedFetch({ pluginOptions, getLiveOptions, local }) }
+        if (!key) {
+          const remote = remoteOf(pluginOptions, auth, provider, local, autoDefaultApi).origin
+          return { fetch: createUnsignedFetch({ pluginOptions, getLiveOptions, local, remote }) }
+        }
         const origin = resolveOrigin(pluginOptions, auth, provider)
         const { origin: remote, pinned } = remoteOf(pluginOptions, auth, provider, local, autoDefaultApi)
         return {
