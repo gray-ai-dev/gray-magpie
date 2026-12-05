@@ -1,6 +1,6 @@
 {
   "name": "@gray/magpie",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Gray (gray.ai) for Magpie and OpenCode: sign in with a Gray API key or through the Gray Local Client, live USD balance, multi-protocol relaying, and routing managed by the Gray client or your Gray key",
   "type": "module",
   "main": "./opencode.mjs",

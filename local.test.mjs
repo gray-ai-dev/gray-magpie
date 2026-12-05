@@ -89,10 +89,11 @@ const consolePage = (uiToken) =>
 // A Gray Local as the client lays itself out: tokens.json, config.toml and daemon.pid in its data
 // directory; its console serving its page with no credential (or `page`), and with its token
 // /api/overview as Gray Local's does (or `overview`) and, with `routing` (a client with routing,
-// `{ enabled }`), /api/routing/state; its proxy recording what it gets and answering with `proxy`
-// (else `{}`). `consoleRequests` holds every request the console got. `portsInConfig: false`: a
+// `{ enabled }`), /api/routing/state, which the overview also says in its `routing` unless
+// `overviewSaysRouting` is false (a client from before that field); its proxy recording what it
+// gets and answering with `proxy` (else `{}`). `consoleRequests` holds every request the console got. `portsInConfig: false`: a
 // client started with its ports on the command line, so that only daemon.pid names them.
-async function startFakeLocal(t, { configured = true, overview, page, proxy, tokens, routing = { enabled: true }, upstreamBaseUrl = ORIGIN, portsInConfig = true } = {}) {
+async function startFakeLocal(t, { configured = true, overview, page, proxy, tokens, routing = { enabled: true }, overviewSaysRouting = true, upstreamBaseUrl = ORIGIN, portsInConfig = true } = {}) {
   const dataDir = mkdtempSync(join(ROOT, "data-"))
   const uiToken = "ui-token-test-123"
   const proxyToken = "local-proxy-token-456"
@@ -123,6 +124,7 @@ async function startFakeLocal(t, { configured = true, overview, page, proxy, tok
         upstreamBaseUrl,
         connection: { configured, upstreamBaseUrl },
         genericSetup: { baseUrl: `http://127.0.0.1:${proxyPort}`, localProxyToken: proxyToken },
+        ...(routing && overviewSaysRouting ? { routing: { enabled: routing.enabled } } : {}),
       })
     }
     if (req.url === "/api/routing/state" && routing) return json(res, { rev: 1, settings: { enabled: routing.enabled, auto: true }, storeOk: true, agents: [], sessions: [] })
@@ -236,9 +238,17 @@ test("readLocalGrayState: no folder is no client; without a live daemon.pid the 
   assert.equal(state.uiPort, 9785)
   assert.equal(state.proxyBaseUrl, "http://127.0.0.1:9784")
   assert.equal(state.localProxyToken, "tok1")
+
+  // keep-data uninstall writes .uninstalled while preserving config/tokens: installed stays false even if a PID was recycled
+  writeFileSync(join(dir, ".uninstalled"), "")
+  assert.equal(readLocalGrayState(dir).installed, false)
+  writeFileSync(join(dir, "daemon.pid"), JSON.stringify({ pid: process.pid, proxyPort: 9784, uiPort: 9785 }))
+  assert.equal(readLocalGrayState(dir).installed, false)
+  rmSync(join(dir, ".uninstalled"))
+  assert.equal(readLocalGrayState(dir).installed, true)
 })
 
-test("rewriteLocalUrl takes off the origin's path, keeps /v1beta and the query, and drops a key in the query whatever its case", () => {
+test("rewriteLocalUrl takes off the origin's path, keeps /v1beta, and keeps the query exactly as it came", () => {
   assert.equal(
     rewriteLocalUrl("https://api.gray.ai/v1/messages?beta=true", "http://127.0.0.1:8784", "https://api.gray.ai"),
     "http://127.0.0.1:8784/v1/messages?beta=true",
@@ -248,8 +258,8 @@ test("rewriteLocalUrl takes off the origin's path, keeps /v1beta and the query, 
     "http://127.0.0.1:18784/v1/chat/completions",
   )
   assert.equal(
-    rewriteLocalUrl("https://host/team/v1beta/models/m:streamGenerateContent?alt=sse&KEY=k1&Api_Key=k2", "http://127.0.0.1:8784", "https://host/team"),
-    "http://127.0.0.1:8784/v1beta/models/m:streamGenerateContent?alt=sse",
+    rewriteLocalUrl("https://host/team/v1beta/models/m:streamGenerateContent?alt=sse&label=a%20b&opaque=%FF&plus=a+b", "http://127.0.0.1:8784", "https://host/team"),
+    "http://127.0.0.1:8784/v1beta/models/m:streamGenerateContent?alt=sse&label=a%20b&opaque=%FF&plus=a+b",
   )
 })
 
@@ -334,21 +344,30 @@ test("the console token goes only to a console whose page, asked with no credent
   }
   assert.equal(calls.length, 0)
 
-  // Gray Local's own page: then, and only then, the token reads its status
+  // Gray Local's own page: then, and only then, the token reads its status, and its routing state
+  // when its overview does not say whether its routing is on
   const local = await startFakeLocal(t)
   assert.equal((await discoverLocalGray({ dataDir: local.dataDir })).running, true)
   assert.deepEqual(local.consoleRequests.map((r) => [r.url, r.headers["x-gray-ui-token"] ?? null]), [
     ["/", null],
     ["/api/overview", local.uiToken],
-    ["/api/routing/state", local.uiToken],
+  ])
+  const older = await startFakeLocal(t, { overviewSaysRouting: false })
+  assert.equal((await discoverLocalGray({ dataDir: older.dataDir })).running, true)
+  assert.deepEqual(older.consoleRequests.map((r) => [r.url, r.headers["x-gray-ui-token"] ?? null]), [
+    ["/", null],
+    ["/api/overview", older.uiToken],
+    ["/api/routing/state", older.uiToken],
   ])
 })
 
 test("the console token goes only on the connection the page was read on: one connection a probe, and none after the console closes it", async (t) => {
-  const local = await startFakeLocal(t)
-  assert.equal((await discoverLocalGray({ dataDir: local.dataDir })).running, true)
-  assert.equal(local.connections(), 1)
-  assert.equal(local.consoleRequests.length, 3)
+  for (const [options, requests] of [[{}, 2], [{ overviewSaysRouting: false }, 3]]) {
+    const local = await startFakeLocal(t, options)
+    assert.equal((await discoverLocalGray({ dataDir: local.dataDir })).running, true)
+    assert.equal(local.connections(), 1)
+    assert.equal(local.consoleRequests.length, requests)
+  }
 
   // a console that closes the page's connection: whatever answers next may not be Gray Local
   const closing = await startFakeLocal(t, {
@@ -362,32 +381,101 @@ test("the console token goes only on the connection the page was read on: one co
   assert.equal(closing.connections(), 1)
 })
 
+class ManualTimers {
+  constructor() {
+    this.now = 0
+    this.fired = 0
+    this.nextId = 1
+    this.pending = new Map()
+  }
+  setTimeout = (fn, ms) => {
+    const id = this.nextId++
+    this.pending.set(id, { due: this.now + ms, fn })
+    return id
+  }
+  clearTimeout = (id) => {
+    this.pending.delete(id)
+  }
+  advance(ms) {
+    this.now += ms
+    while (true) {
+      let nextId
+      let nextDue = Infinity
+      for (const [id, entry] of this.pending) {
+        if (entry.due <= this.now && entry.due < nextDue) {
+          nextDue = entry.due
+          nextId = id
+        }
+      }
+      if (nextId === undefined) break
+      const entry = this.pending.get(nextId)
+      this.pending.delete(nextId)
+      this.fired += 1
+      entry.fn()
+    }
+  }
+}
+
 test("the probe ends at its time limit however slowly the answer comes, and at an answer over its size cap", async (t) => {
+  let overviewRes
+  let overviewArrived
+  let overviewClosed
+  const arrived = new Promise((resolve) => { overviewArrived = resolve })
+  const closed = new Promise((resolve) => { overviewClosed = resolve })
   const trickle = await startFakeLocal(t, {
     overview: (_req, res) => {
+      overviewRes = res
       res.writeHead(200, { "content-type": "application/json" })
-      const timer = setInterval(() => res.write(" "), 50)
-      res.on("close", () => clearInterval(timer))
+      res.write(" ")
+      res.on("close", () => overviewClosed())
+      overviewArrived()
     },
   })
-  let started = Date.now()
-  assert.equal((await discoverLocalGray({ dataDir: trickle.dataDir, timeoutMs: 400 })).running, false)
-  assert.ok(Date.now() - started < 1500, `trickle ended after ${Date.now() - started} ms`)
+  const trickleTimers = new ManualTimers()
+  let trickleSettled = false
+  const trickleProbe = discoverLocalGray({
+    dataDir: trickle.dataDir,
+    timeoutMs: 400,
+    now: () => trickleTimers.now,
+    timers: trickleTimers,
+  }).finally(() => { trickleSettled = true })
+  await arrived
+  // Ongoing response bytes do not extend the probe's total time budget.
+  for (let i = 0; i < 3; i += 1) {
+    overviewRes.write(" ")
+    trickleTimers.advance(100)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(trickleSettled, false)
+  }
+  trickleTimers.advance(100)
+  assert.equal((await trickleProbe).running, false)
+  assert.equal(trickleTimers.fired, 1)
+  await closed
 
+  let hugeClosed
+  const hugeEnded = new Promise((resolve) => { hugeClosed = resolve })
+  let bytesWritten = 0
   const huge = await startFakeLocal(t, {
     overview: (_req, res) => {
       res.writeHead(200, { "content-type": "application/json" })
+      res.on("close", () => hugeClosed())
       const chunk = Buffer.alloc(256 * 1024, 0x20)
       const pump = () => {
-        while (!res.destroyed && res.write(chunk));
+        while (!res.destroyed) {
+          bytesWritten += chunk.length
+          if (!res.write(chunk)) break
+        }
         if (!res.destroyed) res.once("drain", pump)
       }
       pump()
     },
   })
-  started = Date.now()
-  assert.equal((await discoverLocalGray({ dataDir: huge.dataDir, timeoutMs: 10_000 })).running, false)
-  assert.ok(Date.now() - started < 5000, `oversized answer ended after ${Date.now() - started} ms`)
+  // Never advance hugeTimers: the probe can finish only because the size cap aborts it, not a timeout.
+  const hugeTimers = new ManualTimers()
+  assert.equal((await discoverLocalGray({ dataDir: huge.dataDir, timeoutMs: 10_000, now: () => hugeTimers.now, timers: hugeTimers })).running, false)
+  assert.equal(hugeTimers.fired, 0)
+  assert.ok(bytesWritten > 2 * 1024 * 1024)
+  await hugeEnded
 })
 
 test("the finder asks the client once while daemon.pid stays the same, again once it changes or is forgotten", async (t) => {
@@ -408,22 +496,35 @@ test("the finder asks the client once while daemon.pid stays the same, again onc
 })
 
 test("each caller's abort ends its own wait for the client; the probe it shares goes on for the others", async (t) => {
-  const hung = []
-  const local = await startFakeLocal(t, { overview: (req) => hung.push(req) })
+  let overviewArrived
+  const arrived = new Promise((resolve) => { overviewArrived = resolve })
+  let probeClosed = false
+  const local = await startFakeLocal(t, {
+    overview: (_req, res) => {
+      res.on("close", () => { if (!res.writableEnded) probeClosed = true })
+      overviewArrived()
+    },
+  })
   const calls = stubFetch(t)
-  const { fetch } = await accountFetch(local)
+  const timers = new ManualTimers()
+  const { fetch } = await accountFetch(local, { options: { localNow: () => timers.now, localTimers: timers } })
 
   const controller = new AbortController()
-  const started = Date.now()
   const aborted = fetch(`${ORIGIN}/v1/chat/completions`, { ...post(), signal: controller.signal })
-  const other = fetch(`${ORIGIN}/v1/chat/completions`, post())
-  setTimeout(() => controller.abort(), 50)
+  let otherSettled = false
+  const other = fetch(`${ORIGIN}/v1/chat/completions`, post()).finally(() => { otherSettled = true })
+  await arrived
+  controller.abort()
   await assert.rejects(aborted, { name: "AbortError" })
-  assert.ok(Date.now() - started < 1000, `aborted after ${Date.now() - started} ms`)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(otherSettled, false)
+  assert.equal(probeClosed, false)
   assert.equal(calls.length, 0)
 
   // the other caller waits for the probe's time limit, then goes straight to Gray
+  timers.advance(1500)
   assert.equal((await other).status, 200)
+  assert.equal(timers.fired, 1)
   assert.equal(local.overviews(), 1)
   assert.deepEqual(calls.map((c) => c.url), [`${ORIGIN}/v1/chat/completions`])
 
@@ -539,10 +640,10 @@ test("only the redirects Fetch would follow end a request; a 304 and its ETag co
   assert.equal((await fetch(`${ORIGIN}/v1/chat/completions`, post())).status, 302)
 })
 
-test("Magpie's own headers never reach Gray through either client: a released one is sent none, one that takes them off is sent the session's two", async (t) => {
+test("Magpie's own headers never reach Gray through either client: a released one is sent none, one that takes them off is sent the three it reads, the session's two and the caller", async (t) => {
   // the nine Magpie's host takes off every fetch it carries, and one more of its kind
   const magpie = {
-    "x-magpie-work-dir": "/Users/someone/project",
+    "x-magpie-work-dir": "/srv/work/project",
     "x-magpie-work-git": "git@example.test:team/repo.git",
     "x-magpie-fallback": "1",
     "x-magpie-session": "s-1",
@@ -558,7 +659,7 @@ test("Magpie's own headers never reach Gray through either client: a released on
   for (const [name, routing, toClient] of [
     ["released 0.1.0, no routing", null, []],
     ["routing off: sends them on", { enabled: false }, []],
-    ["routing on: takes them off", { enabled: true }, ["x-magpie-session", "x-magpie-subagent"]],
+    ["routing on: takes them off", { enabled: true }, ["x-magpie-caller-agent", "x-magpie-session", "x-magpie-subagent"]],
   ]) {
     const upstream = await startServer(t)
     const local = await startFakeLocal(t, { routing, proxy: relayTo(upstream, { dropsMagpie: routing?.enabled === true }) })
@@ -568,6 +669,8 @@ test("Magpie's own headers never reach Gray through either client: a released on
     assert.equal(upstream.received.length, 2, name)
     for (const r of upstream.received) assert.deepEqual(magpieOf(r.headers), [], name)
     for (const r of local.received) assert.deepEqual(magpieOf(r.headers), toClient, name)
+    // each as Magpie sent it
+    for (const r of local.received) for (const header of toClient) assert.equal(r.headers[header], magpie[header], `${name} ${header}`)
   }
   assert.equal(calls.length, 0)
 })
@@ -1883,158 +1986,298 @@ test("OpenCode 2 keeps a Local Client account's model list when the client goes 
   assert.equal(calls.length, 0)
 })
 
-// ---- Passthrough fidelity & foreign vendor credential stripping through Gray Local ----------
-
-const PASSTHROUGH_AGENT_HEADERS = {
-  "user-agent": "claude-cli/2.1.336 (external, sdk-cli)",
-  "x-app": "cli",
-  "anthropic-version": "2023-06-01",
-  "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14",
-  "anthropic-dangerous-direct-browser-access": "true",
-  "x-stainless-lang": "js",
-  "x-stainless-package-version": "0.70.0",
-  "x-stainless-retry-count": "0",
-  "x-claude-code-session-id": "cc-session-123",
-  accept: "application/json",
-  "content-type": "application/json",
-}
-
-const PASSTHROUGH_MAGPIE_HEADERS = {
-  "x-magpie-caller-agent": "claude",
-  "x-magpie-session": "s-1",
-  "x-magpie-work-dir": "/tmp/project",
-}
-
-const PASSTHROUGH_FOREIGN_HEADERS = {
-  "chatgpt-account-id": "acct-other-vendor",
-  "x-oai-attestation": "attest-other-vendor",
-  "x-openai-actor-authorization": "Bearer actor-other-vendor",
-  "openai-organization": "org-other-vendor",
-  "openai-project": "proj-other-vendor",
-  "anthropic-organization-id": "anth-org-other",
-  "x-goog-user-project": "gcp-proj-other",
-  "x-openai-api-key": "sk-other-openai",
-  "x-anthropic-api-key": "sk-ant-other",
-  "api-key": "azure-other-key",
-  "proxy-authorization": "Basic proxy-cred",
-  cookie: "session=other-cookie",
-  "x-auth-token": "other-auth-token",
-  "ocp-apim-subscription-key": "azure-sub-key",
-  "x-amz-security-token": "aws-sec-token",
-  "x-github-token": "gh-other-token",
-  "copilot-session-token": "cop-sess-token",
-}
-
-const PASSTHROUGH_RAW_BODY = '{  "stream" : false , "tools": [] , "model": "anthropic/claude-sonnet-5",  "max_tokens": 32000 , "messages": [ { "role": "user", "content": "hi" } ] }'
-
-function assertPassthroughRecord(rec, { expectedCredentialHeader, expectedCredentialValue, expectedMagpieKeys, forbiddenSecret }) {
-  assert.equal(rec.url, "/v1/messages?beta=true")
-  assert.equal(rec.body, PASSTHROUGH_RAW_BODY)
-  for (const [k, v] of Object.entries(PASSTHROUGH_AGENT_HEADERS)) {
-    assert.equal(rec.headers[k], v, k)
-  }
-  if (expectedCredentialHeader) {
-    assert.equal(rec.headers[expectedCredentialHeader], expectedCredentialValue)
-  }
-  for (const k of Object.keys(PASSTHROUGH_FOREIGN_HEADERS)) {
-    assert.equal(rec.headers[k], undefined, k)
-  }
-  for (const value of Object.values(rec.headers)) {
-    assert.equal(String(value).includes(forbiddenSecret), false)
-  }
-  assert.deepEqual(Object.keys(rec.headers).filter((k) => k.startsWith("x-magpie-")).sort(), expectedMagpieKeys)
-}
-
-test("passthrough for an API key account through Gray Local keeps agent headers, query, and raw body bytes, and drops foreign vendor credentials", async (t) => {
-  const calls = stubFetch(t, () => {
-    throw new Error("globalThis.fetch is not for Gray Local requests")
-  })
-  const incomingHeaders = {
-    ...PASSTHROUGH_AGENT_HEADERS,
-    ...PASSTHROUGH_MAGPIE_HEADERS,
-    ...PASSTHROUGH_FOREIGN_HEADERS,
-    authorization: "Bearer agent-magpie-key",
-    "x-api-key": "agent-magpie-key",
-  }
-
-  for (const [name, routing, toClientMagpie] of [
-    ["routing on", { enabled: true }, ["x-magpie-session"]],
-    ["released client without routing", null, []],
-  ]) {
-    const upstream = await startServer(t)
-    const local = await startFakeLocal(t, { routing, proxy: relayTo(upstream, { dropsMagpie: routing?.enabled === true }) })
-    const { fetch } = await accountFetch(local)
-
-    assert.equal((await fetch(`${ORIGIN}/v1/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders))).status, 200, name)
-    assert.equal((await fetch(new Request(`${ORIGIN}/v1/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders)))).status, 200, name)
-    assert.equal((await fetch(`${ORIGIN}/v1beta/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders))).status, 200, name)
-
-    assert.equal(local.received.length, 3, name)
-    assert.equal(upstream.received.length, 3, name)
-    for (const r of local.received) {
-      assertPassthroughRecord(r, {
-        expectedCredentialHeader: "x-api-key",
-        expectedCredentialValue: local.proxyToken,
-        expectedMagpieKeys: toClientMagpie,
-        forbiddenSecret: "agent-magpie-key",
-      })
-      assert.equal(r.headers.authorization, undefined, name)
-    }
-    for (const r of upstream.received) {
-      assertPassthroughRecord(r, {
-        expectedMagpieKeys: [],
-        forbiddenSecret: "agent-magpie-key",
-      })
-    }
-    noKeyIn(local.received)
-  }
-  assert.equal(calls.length, 0)
+test("a fetch init's members count whether they are its own or inherited, on every way out", async (t) => {
+  const local = await startFakeLocal(t)
+  const calls = stubFetch(t)
+  const inherited = () => Object.create({ method: "POST", headers: { "content-type": "application/json", "x-app": "cli" }, body: '{"model":"m"}' })
+  const straight = async (account) => (await (await GrayAuthPlugin({}, { localDataDir: join(ROOT, "no-client") })).auth.loader(async () => account)).fetch
+  await (await straight(ACCOUNT))(`${ORIGIN}/v1/chat/completions`, inherited())
+  await (await straight(ACCOUNT))("https://model.example/v1/chat/completions", inherited())
+  await (await straight({ type: "api", key: "sk-not-gray" }))(`${ORIGIN}/v1/chat/completions`, inherited())
+  await (await accountFetch(local)).fetch(`${ORIGIN}/v1/chat/completions`, inherited())
+  await (await accountFetch(local, { account: LOCAL_ACCOUNT })).fetch(`${ORIGIN}/v1/chat/completions`, inherited())
+  const sent = [
+    ...calls.map((c) => [c.method, c.body, c.headers.get("x-app")]),
+    ...local.received.map((r) => [r.method, r.body, r.headers["x-app"]]),
+  ]
+  assert.deepEqual(sent, Array.from({ length: 5 }, () => ["POST", '{"model":"m"}', "cli"]))
 })
 
-test("passthrough for a Local Client account keeps agent headers, query, and raw body bytes, and drops foreign vendor credentials", async (t) => {
-  const calls = stubFetch(t, () => {
-    throw new Error("globalThis.fetch is not for a Local Client account")
-  })
-  const incomingHeaders = {
-    ...PASSTHROUGH_AGENT_HEADERS,
-    ...PASSTHROUGH_MAGPIE_HEADERS,
-    ...PASSTHROUGH_FOREIGN_HEADERS,
-    authorization: "Bearer agent-magpie-key",
-    "x-api-key": SENTINEL,
-  }
+// ---- What a request carries out, by where it goes ------------------------------
 
-  for (const [name, routing, toClientMagpie] of [
-    ["routing on", { enabled: true }, ["x-magpie-session"]],
-    ["released client without routing", null, []],
+// Every header name the captured requests of every harness carry for the harness, its session or
+// its agents, and the families beside them (anthropic-*, openai-*, x-stainless-*, originator,
+// user-agent): no destination takes any of them off.
+const HARNESS_HEADER_NAMES = [
+  "accept",
+  "accept-language",
+  "anthropic-beta",
+  "anthropic-dangerous-direct-browser-access",
+  "anthropic-version",
+  "b3",
+  "content-type",
+  "openai-beta",
+  "originator",
+  "session-id",
+  "thread-id",
+  "traceparent",
+  "user-agent",
+  "version",
+  "x-app",
+  "x-claude-1p-request-class",
+  "x-claude-code-agent-id",
+  "x-claude-code-agent-type",
+  "x-claude-code-compaction",
+  "x-claude-code-parent-agent-id",
+  "x-claude-code-prev-tool-durations",
+  "x-claude-code-prompt-id",
+  "x-claude-code-request-class",
+  "x-claude-code-session-id",
+  "x-client-request-id",
+  "x-codex-beta-features",
+  "x-codex-parent-thread-id",
+  "x-codex-turn-metadata",
+  "x-codex-window-id",
+  "x-deepseek-harness-compact",
+  "x-deepseek-harness-session-id",
+  "x-deepseek-harness-session-type",
+  "x-deepseek-harness-subagent-parent-session-id",
+  "x-deepseek-harness-user-id",
+  "x-goog-api-client",
+  "x-gray-routing",
+  "x-gray-routing-params",
+  "x-grok-client-identifier",
+  "x-grok-client-mode",
+  "x-grok-client-version",
+  "x-grok-conv-group-id",
+  "x-grok-conv-id",
+  "x-grok-model-override",
+  "x-grok-req-id",
+  "x-grok-session-id",
+  "x-grok-turn-idx",
+  "x-openai-internal-codex-responses-lite",
+  "x-openai-memgen-request",
+  "x-openai-subagent",
+  "x-opencode-client",
+  "x-opencode-parent-session-id",
+  "x-opencode-project",
+  "x-opencode-session",
+  "x-opencode-session-id",
+  "x-parent-session-id",
+  "x-request-id",
+  "x-session-affinity",
+  "x-session-id",
+  "x-stainless-arch",
+  "x-stainless-lang",
+  "x-stainless-os",
+  "x-stainless-package-version",
+  "x-stainless-retry-count",
+  "x-stainless-runtime",
+  "x-stainless-runtime-version",
+  "x-stainless-timeout",
+]
+
+// Magpie's own, one of a name nobody knows among them; the client reads three
+const MAGPIE_OWN = { "x-magpie-session": "s-1", "x-magpie-subagent": "a-1", "x-magpie-caller-agent": "claude", "x-magpie-work-dir": "/srv/work/project", "x-magpie-trace": "t-1" }
+const CLIENT_READS = new Set(["x-magpie-session", "x-magpie-subagent", "x-magpie-caller-agent"])
+// Gray's own ids for the client
+const LOCAL_ONLY = { "x-pi-agent-id": "pi-a-1", "x-pi-parent-id": "pi-a-0", "x-dsh-agent-id": "dsh-a-1", "x-dsh-parent-id": "dsh-a-0", "x-dsh-fork": "1" }
+// never the host's, wherever the request goes
+const NEVER_THE_HOSTS = {
+  "chatgpt-account-id": "acct-other",
+  "x-oai-attestation": "attest-other",
+  "openai-organization": "org-other",
+  "openai-project": "proj-other",
+  "anthropic-organization-id": "anth-org-other",
+  "x-goog-user-project": "gcp-proj-other",
+  "x-opencode-org-id": "wrk_other",
+  "x-dashscope-workspace": "ws-other",
+  "ocp-apim-subscription-key": "apim-other",
+  "x-auth-token": "auth-other",
+  "x-amz-security-token": "aws-other",
+  "x-github-token": "gh-other",
+  "copilot-session-token": "cop-other",
+  "x-xai-token-auth": "xai-other",
+  "cf-access-jwt-assertion": "eyJ.access-assertion.sig",
+}
+// credentials by their names: off on Gray's exits; at a model's own address they may be the host's
+const BY_NAME = {
+  "private-token": "pt-other",
+  "x-vendor-secret": "sec-other",
+  "x-openai-api-key": "sk-openai-other",
+  "x-openai-actor-authorization": "Bearer actor-other",
+  "proxy-authorization": "Basic proxy-other",
+  cookie: "session=other",
+  "api-key": "azure-other",
+  apikey: "plain-other",
+  "cf-access-client-id": "svc-id.access",
+  "cf-access-client-secret": "svc-secret",
+}
+const SENT_QUERY = `?label=a%20b&opaque=%FF&plus=a+b&api_key=sk-other&Access_Token=tok-other&key=${KEY}&keep=1`
+const QUERY_WITHOUT_CREDENTIALS = "?label=a%20b&opaque=%FF&plus=a+b&keep=1"
+const QUERY_WITHOUT_GRAY_KEY = "?label=a%20b&opaque=%FF&plus=a+b&api_key=sk-other&Access_Token=tok-other&keep=1"
+const SENT_BODY = '{"model":"m"}'
+const UNREADABLE = { type: "api", key: "sk-not-gray" }
+
+const straightTo = async (account) => (await (await GrayAuthPlugin({}, { localDataDir: join(ROOT, "no-client") })).auth.loader(async () => account)).fetch
+const fromFetch = (calls) => () => {
+  const c = calls.at(-1)
+  return { url: c.url, method: c.method, body: c.body, get: (name) => c.headers.get(name) }
+}
+const fromClient = (local) => () => {
+  const r = local.received.at(-1)
+  return { url: r.url, method: r.method, body: r.body, get: (name) => r.headers[name] ?? null }
+}
+
+// Each destination by each transport that reaches it: the credential the host set, the one that
+// arrives, and the query that arrives.
+const WAYS = [
+  {
+    to: "gray",
+    by: "an account's Gray key",
+    async setup(t) {
+      return { fetch: await straightTo(ACCOUNT), last: fromFetch(stubFetch(t)), address: `${ORIGIN}/v1/chat/completions`, path: `${ORIGIN}/v1/chat/completions`, host: `Bearer ${KEY}`, credential: `Bearer ${KEY}`, query: QUERY_WITHOUT_CREDENTIALS }
+    },
+  },
+  {
+    to: "gray",
+    by: "an account with no key the plugin can read",
+    async setup(t) {
+      return { fetch: await straightTo(UNREADABLE), last: fromFetch(stubFetch(t)), address: `${ORIGIN}/v1/chat/completions`, path: `${ORIGIN}/v1/chat/completions`, host: "Bearer sk-not-gray", credential: "Bearer sk-not-gray", query: QUERY_WITHOUT_CREDENTIALS }
+    },
+  },
+  {
+    to: "client",
+    by: "an account's Gray key, a client whose overview says its routing is on",
+    async setup(t) {
+      stubFetch(t, () => assert.fail("globalThis.fetch"))
+      const local = await startFakeLocal(t)
+      return { fetch: (await accountFetch(local)).fetch, last: fromClient(local), address: `${ORIGIN}/v1/chat/completions`, path: "/v1/chat/completions", host: `Bearer ${KEY}`, credential: `Bearer ${local.proxyToken}`, query: QUERY_WITHOUT_CREDENTIALS, keepsSession: true, keepsLocalIds: true }
+    },
+  },
+  {
+    to: "client",
+    by: "an account's Gray key, a client whose overview says its routing is off",
+    async setup(t) {
+      stubFetch(t, () => assert.fail("globalThis.fetch"))
+      const local = await startFakeLocal(t, { routing: { enabled: false } })
+      return { fetch: (await accountFetch(local)).fetch, last: fromClient(local), address: `${ORIGIN}/v1/chat/completions`, path: "/v1/chat/completions", host: `Bearer ${KEY}`, credential: `Bearer ${local.proxyToken}`, query: QUERY_WITHOUT_CREDENTIALS, keepsLocalIds: true }
+    },
+  },
+  {
+    to: "client",
+    by: "an account's Gray key, a client with routing on whose overview does not say",
+    async setup(t) {
+      stubFetch(t, () => assert.fail("globalThis.fetch"))
+      const local = await startFakeLocal(t, { overviewSaysRouting: false })
+      return { fetch: (await accountFetch(local)).fetch, last: fromClient(local), address: `${ORIGIN}/v1/chat/completions`, path: "/v1/chat/completions", host: `Bearer ${KEY}`, credential: `Bearer ${local.proxyToken}`, query: QUERY_WITHOUT_CREDENTIALS, keepsSession: true }
+    },
+  },
+  {
+    to: "client",
+    by: "an account's Gray key, a released client",
+    async setup(t) {
+      stubFetch(t, () => assert.fail("globalThis.fetch"))
+      const local = await startFakeLocal(t, { routing: null })
+      return { fetch: (await accountFetch(local)).fetch, last: fromClient(local), address: `${ORIGIN}/v1/chat/completions`, path: "/v1/chat/completions", host: `Bearer ${KEY}`, credential: `Bearer ${local.proxyToken}`, query: QUERY_WITHOUT_CREDENTIALS }
+    },
+  },
+  {
+    to: "client",
+    by: "a Local Client account",
+    async setup(t) {
+      stubFetch(t, () => assert.fail("globalThis.fetch"))
+      const local = await startFakeLocal(t)
+      return { fetch: (await accountFetch(local, { account: LOCAL_ACCOUNT })).fetch, last: fromClient(local), address: `${ORIGIN}/v1/chat/completions`, path: "/v1/chat/completions", host: `Bearer ${SENTINEL}`, credential: `Bearer ${local.proxyToken}`, query: QUERY_WITHOUT_CREDENTIALS, keepsSession: true, keepsLocalIds: true }
+    },
+  },
+  {
+    to: "model",
+    by: "an account's Gray key",
+    async setup(t) {
+      const address = "https://model.example/v1/chat/completions"
+      return { fetch: await straightTo(ACCOUNT), last: fromFetch(stubFetch(t)), address, path: address, host: `Bearer ${KEY}`, credential: null, query: QUERY_WITHOUT_GRAY_KEY }
+    },
+  },
+  {
+    to: "model",
+    by: "an account with no key the plugin can read",
+    async setup(t) {
+      const address = "https://model.example/v1/chat/completions"
+      return { fetch: await straightTo(UNREADABLE), last: fromFetch(stubFetch(t)), address, path: address, host: "Bearer sk-not-gray", credential: "Bearer sk-not-gray", query: SENT_QUERY }
+    },
+  },
+  {
+    to: "model",
+    by: "an account with no key the plugin can read, on Messages",
+    async setup(t) {
+      const address = "https://model.example/v1/messages"
+      return { fetch: await straightTo(UNREADABLE), last: fromFetch(stubFetch(t)), address, path: address, auth: "x-api-key", host: "sk-not-gray", credential: "sk-not-gray", query: SENT_QUERY }
+    },
+  },
+]
+
+test("a client whose overview says whether its routing is on is not asked for its routing state, and takes Gray's local-only ids; one whose overview does not say is asked, as before, and does not take them", async (t) => {
+  for (const [name, options, drops, takesLocalIds, asked] of [
+    ["the overview says on", {}, true, true, false],
+    ["the overview says off", { routing: { enabled: false } }, false, true, false],
+    ["routing on, the overview does not say", { overviewSaysRouting: false }, true, false, true],
+    ["a released client, no routing", { routing: null }, false, false, true],
   ]) {
-    const upstream = await startServer(t)
-    const local = await startFakeLocal(t, { routing, proxy: relayTo(upstream, { dropsMagpie: routing?.enabled === true }) })
-    const hooks = await GrayAuthPlugin({}, { localDataDir: local.dataDir })
-    const { fetch } = await hooks.auth.loader(async () => LOCAL_ACCOUNT)
-
-    assert.equal((await fetch(`${ORIGIN}/v1/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders))).status, 200, name)
-    assert.equal((await fetch(new Request(`${ORIGIN}/v1/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders)))).status, 200, name)
-    assert.equal((await fetch(`${ORIGIN}/v1beta/messages?beta=true`, post(PASSTHROUGH_RAW_BODY, incomingHeaders))).status, 200, name)
-
-    assert.equal(local.received.length, 3, name)
-    assert.equal(upstream.received.length, 3, name)
-    for (const r of local.received) {
-      assertPassthroughRecord(r, {
-        expectedCredentialHeader: "x-api-key",
-        expectedCredentialValue: local.proxyToken,
-        expectedMagpieKeys: toClientMagpie,
-        forbiddenSecret: "agent-magpie-key",
-      })
-      assert.equal(r.headers.authorization, undefined, name)
-    }
-    for (const r of upstream.received) {
-      assertPassthroughRecord(r, {
-        expectedMagpieKeys: [],
-        forbiddenSecret: "agent-magpie-key",
-      })
-    }
-    nothingOf(local.received, SENTINEL, KEY)
-    nothingOf(upstream.received, SENTINEL, local.proxyToken)
+    const local = await startFakeLocal(t, options)
+    const found = await discoverLocalGray({ dataDir: local.dataDir })
+    assert.equal(found.running, true, name)
+    assert.equal(found.dropsMagpieHeaders, drops, name)
+    assert.equal(found.dropsLocalIds, takesLocalIds, name)
+    assert.equal(local.consoleRequests.some((r) => r.url === "/api/routing/state"), asked, name)
   }
-  assert.equal(calls.length, 0)
+})
+
+// The two forms a host hands a request in
+const FORMS = {
+  "a Request": (url, headers) => [new Request(url, { method: "POST", headers, body: SENT_BODY })],
+  "a URL with init": (url, headers) => [url, { method: "POST", headers, body: SENT_BODY }],
+}
+
+test("where a request goes decides what it loses, whichever transport sends it and in either form: what the table takes off is gone, everything else arrives, and the query keeps every other byte", async (t) => {
+  for (const way of WAYS) {
+    for (const [form, make] of Object.entries(FORMS)) {
+      const at = await way.setup(t)
+      const name = `${way.to}, ${way.by}, ${form}`
+      const harness = Object.fromEntries(HARNESS_HEADER_NAMES.map((header) => [header, `v-${header}`]))
+      await at.fetch(...make(`${at.address}${SENT_QUERY}`, { ...harness, ...MAGPIE_OWN, ...LOCAL_ONLY, ...NEVER_THE_HOSTS, ...BY_NAME, [at.auth ?? "authorization"]: at.host }))
+      const got = at.last()
+      assert.equal(got.url, `${at.path}${at.query}`, name)
+      assert.equal(got.method, "POST", name)
+      assert.equal(got.body, SENT_BODY, name)
+      assert.equal(got.get(at.auth ?? "authorization"), at.credential, name)
+      for (const header of HARNESS_HEADER_NAMES) assert.equal(got.get(header), `v-${header}`, `${name}: ${header}`)
+      for (const [header, value] of Object.entries(MAGPIE_OWN)) assert.equal(got.get(header), at.keepsSession && CLIENT_READS.has(header) ? value : null, `${name}: ${header}`)
+      for (const [header, value] of Object.entries(LOCAL_ONLY)) assert.equal(got.get(header), at.keepsLocalIds ? value : null, `${name}: ${header}`)
+      for (const header of Object.keys(NEVER_THE_HOSTS)) assert.equal(got.get(header), null, `${name}: ${header}`)
+      for (const [header, value] of Object.entries(BY_NAME)) assert.equal(got.get(header), way.to === "model" ? value : null, `${name}: ${header}`)
+    }
+  }
+})
+
+test("a request to a model's own address goes as the host made it: a Request with the agent's own query is not rebuilt, so a 307 is followed with its body", async (t) => {
+  const model = await startServer(t, (req, res, record) => {
+    if (req.url.startsWith("/v1/chat/completions")) {
+      res.writeHead(307, { location: `/v1/moved${req.url.slice(req.url.indexOf("?"))}` })
+      return res.end()
+    }
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ body: record.body }))
+  })
+  const fetch = await straightTo(ACCOUNT)
+  const res = await fetch(new Request(`${model.url}/v1/chat/completions?api_key=its-own&label=a%20b`, { method: "POST", headers: { "content-type": "application/json" }, body: SENT_BODY }))
+  assert.equal(res.status, 200)
+  assert.deepEqual(await res.json(), { body: SENT_BODY })
+  assert.deepEqual(
+    model.received.map((r) => [r.method, r.url, r.body]),
+    [
+      ["POST", "/v1/chat/completions?api_key=its-own&label=a%20b", SENT_BODY],
+      ["POST", "/v1/moved?api_key=its-own&label=a%20b", SENT_BODY],
+    ],
+  )
 })

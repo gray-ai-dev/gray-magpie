@@ -154,7 +154,9 @@ export function daemonPidSignature(overrideDir) {
  * A GET to 127.0.0.1 over node:http, direct: no redirect followed, ended at `timeoutMs` after it
  * starts however the answer trickles in, and at an answer larger than the cap.
  */
-function loopbackGet(port, reqPath, headers, timeoutMs = PROBE_TIMEOUT_MS, agent = DIRECT) {
+function loopbackGet(port, reqPath, headers, timeoutMs = PROBE_TIMEOUT_MS, agent = DIRECT, timers) {
+  const schedule = timers?.setTimeout ?? setTimeout
+  const cancel = timers?.clearTimeout ?? clearTimeout
   return new Promise((resolve, reject) => {
     const req = http.request({ agent, hostname: "127.0.0.1", port, path: reqPath, method: "GET", headers }, (res) => {
       const chunks = []
@@ -167,8 +169,8 @@ function loopbackGet(port, reqPath, headers, timeoutMs = PROBE_TIMEOUT_MS, agent
       res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }))
       res.once("error", reject)
     })
-    const timer = setTimeout(() => req.destroy(new Error("Gray Local loopback request timed out")), timeoutMs)
-    req.once("close", () => clearTimeout(timer))
+    const timer = schedule(() => req.destroy(new Error("Gray Local loopback request timed out")), timeoutMs)
+    req.once("close", () => cancel(timer))
     req.on("error", reject)
     req.end()
   })
@@ -195,8 +197,9 @@ export function readLocalGrayState(overrideDir) {
 
   const revealSocketPath = path.join(dataDir, ".ipc", "reveal.sock")
   const hasRevealSocket = fs.existsSync(revealSocketPath)
+  const uninstalledMarker = fs.existsSync(path.join(dataDir, ".uninstalled"))
   return {
-    installed: Boolean(localProxyToken || config || daemon),
+    installed: Boolean((localProxyToken || config || daemon) && !uninstalledMarker),
     dataDir,
     proxyPort,
     uiPort,
@@ -245,16 +248,20 @@ const jsonOf = (res) => (res.status >= 200 && res.status < 300 ? JSON.parse(res.
  *
  * `configured`: whether a Gray key is set up. `upstreamBaseUrl`: where the client forwards to.
  * `dropsMagpieHeaders`: whether the client takes Magpie's `x-magpie-*` headers off before it
- * forwards, as one with routing on does (a released 0.1.0 has no routing and sends them on).
+ * forwards, as one with routing on does. Its overview says whether its routing is on (`routing`);
+ * a client from before that field says so in its routing state, which is asked for only then, and
+ * a released 0.1.0 has no routing and sends them on. `dropsLocalIds`: whether the client takes
+ * Gray's local-only ids off before it forwards, as one whose overview says whether its routing is on
+ * does.
  */
-export async function discoverLocalGray({ dataDir, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+export async function discoverLocalGray({ dataDir, timeoutMs = PROBE_TIMEOUT_MS, now = Date.now, timers } = {}) {
   const state = readLocalGrayState(dataDir)
   const notRunning = { ...state, running: false }
   if (!state.installed || !state.localProxyToken || !state.uiAuthToken) return notRunning
 
-  const deadline = Date.now() + timeoutMs
+  const deadline = now() + timeoutMs
   const agent = oneConnection()
-  const get = (reqPath, headers = {}) => loopbackGet(state.uiPort, reqPath, headers, deadline - Date.now(), agent)
+  const get = (reqPath, headers = {}) => loopbackGet(state.uiPort, reqPath, headers, Math.max(0, deadline - now()), agent, timers)
   const withToken = { "X-Gray-UI-Token": state.uiAuthToken }
   let overview
   let routing
@@ -269,10 +276,12 @@ export async function discoverLocalGray({ dataDir, timeoutMs = PROBE_TIMEOUT_MS 
     if (overview?.proxy?.listening !== true || !validPort(overview?.proxy?.port) || overview?.genericSetup?.localProxyToken !== state.localProxyToken) {
       return notRunning
     }
-    try {
-      routing = jsonOf(await get("/api/routing/state", withToken))
-    } catch {
-      // a client with no routing, or one that did not say in time: it is taken to send them on
+    if (!saysRouting(overview)) {
+      try {
+        routing = jsonOf(await get("/api/routing/state", withToken))
+      } catch {
+        // a client with no routing, or one that did not say in time: it is taken to send them on
+      }
     }
   } finally {
     agent.destroy()
@@ -289,9 +298,13 @@ export async function discoverLocalGray({ dataDir, timeoutMs = PROBE_TIMEOUT_MS 
     configured: typeof configured === "boolean" ? configured : undefined,
     privacyEnabled: typeof privacyEnabled === "boolean" ? privacyEnabled : undefined,
     upstreamBaseUrl: typeof upstream === "string" ? upstream : "",
-    dropsMagpieHeaders: routing?.settings?.enabled === true,
+    dropsMagpieHeaders: saysRouting(overview) ? overview.routing.enabled === true : routing?.settings?.enabled === true,
+    dropsLocalIds: saysRouting(overview),
   }
 }
+
+/** Whether a client's overview says whether its routing is on (`routing: { enabled }`). */
+const saysRouting = (overview) => typeof overview?.routing === "object" && overview.routing !== null
 
 /**
  * The plugin's own record of the ports the client was confirmed on (by a probe), one a line, only
@@ -372,7 +385,7 @@ function ownedBy(dataDir, url) {
  * after a request the client did not take. `owns(url)`: whether an address is one of the client's
  * own (ownedBy), which no Gray key is ever sent to.
  */
-export function createLocalFinder({ dataDir, ttlMs = FOUND_TTL_MS, now = Date.now } = {}) {
+export function createLocalFinder({ dataDir, ttlMs = FOUND_TTL_MS, now = Date.now, timers } = {}) {
   let last = null
   return {
     owns(url) {
@@ -383,7 +396,7 @@ export function createLocalFinder({ dataDir, ttlMs = FOUND_TTL_MS, now = Date.no
       const sig = `${dir}\n${daemonPidSignature(dir)}`
       const at = now()
       if (last && last.sig === sig && at - last.at < ttlMs) return last.found
-      const found = discoverLocalGray({ dataDir: dir })
+      const found = discoverLocalGray({ dataDir: dir, now, timers })
         .then((client) => {
           if (client.running) confirm(portsFile(), [client.proxyPort, client.uiPort])
           return client
@@ -414,13 +427,10 @@ export function underOrigin(url, origin) {
   }
 }
 
-// Query parameters a key may ride in, whatever their case (Gemini's `key`, and `api_key`), as Gray
-// reads them: never handed to the local client.
-const KEY_PARAMS = new Set(["key", "api_key"])
-
 /**
  * A request's URL on the client's proxy: the origin's own path taken off, the rest (`/v1/...` or
- * `/v1beta/...`) put after the proxy's address, with its query string less any key in it.
+ * `/v1beta/...`) put after the proxy's address, with its query string as it came (what a request
+ * may carry to the client is decided before: index.mjs's outgoing).
  *
  *   https://host/team/v1beta/models/M:streamGenerateContent?alt=sse, origin https://host/team
  *   -> http://127.0.0.1:8784/v1beta/models/M:streamGenerateContent?alt=sse
@@ -441,9 +451,6 @@ export function rewriteLocalUrl(requestUrl, proxyBaseUrl, origin) {
   }
   const versioned = /^\/v1(?:beta)?(?:\/|$)/.test(suffix)
   const normalizedPath = versioned ? suffix : `/v1${suffix.startsWith("/") ? suffix : `/${suffix}`}`
-  for (const name of [...new Set(incoming.searchParams.keys())]) {
-    if (KEY_PARAMS.has(name.toLowerCase())) incoming.searchParams.delete(name)
-  }
   return `${proxy.origin}${normalizedPath}${incoming.search}`
 }
 

@@ -4,6 +4,7 @@
 import net from "node:net";
 import readline from "node:readline";
 import { discoverLocalGray, loopbackFetch, readLocalGrayState } from "../local.mjs";
+import pkg from "../package.json" with { type: "json" };
 
 const PROTOCOL_VERSION = "2025-06-18";
 const MAX_REVEAL_TIMEOUT_MS = 45_000;
@@ -26,6 +27,9 @@ function unwrapToolCallReply(msg, fallbackError) {
 
 /** Calls gray_request_reveal over ~/.gray-local/.ipc/reveal.sock (MCP JSON-RPC over UDS). */
 function callRevealViaSocket(socketPath, args, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Reveal request cancelled or timed out"));
+  }
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath);
     const lines = readline.createInterface({ input: socket, crlfDelay: Infinity });
@@ -53,23 +57,37 @@ function callRevealViaSocket(socketPath, args, signal) {
       if (!socket.destroyed && socket.writable) socket.write(`${JSON.stringify(msg)}\n`);
     };
     const onAbort = () => {
-      send({
-        jsonrpc: "2.0",
-        method: "notifications/cancelled",
-        params: { requestId: callId, reason: "Magpie tool call aborted or timed out" },
-      });
-      finishErr(new Error("Reveal request cancelled or timed out"));
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      lines.close();
+      if (!socket.destroyed && socket.writable) {
+        const msg = `${JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: callId, reason: "Magpie tool call aborted or timed out" },
+        })}\n`;
+        const forceClose = setTimeout(() => socket.destroy(), 200);
+        forceClose.unref?.();
+        socket.once("close", () => clearTimeout(forceClose));
+        socket.end(msg, () => {
+          clearTimeout(forceClose);
+          socket.destroy();
+        });
+      } else {
+        socket.destroy();
+      }
+      reject(new Error("Reveal request cancelled or timed out"));
     };
 
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
-    socket.once("error", finishErr);
+    // Always bind error/close handlers on BOTH socket and readline before any abort listener
+    // (readline forwards socket errors onto its own EventEmitter; unhandled ECONNREFUSED would crash the host).
+    socket.on("error", finishErr);
+    lines.on("error", finishErr);
     socket.once("close", () => {
       if (!settled) finishErr(new Error("Gray Local reveal socket closed before responding"));
     });
+    signal?.addEventListener("abort", onAbort, { once: true });
     socket.once("connect", () => {
       send({
         jsonrpc: "2.0",
@@ -78,7 +96,7 @@ function callRevealViaSocket(socketPath, args, signal) {
         params: {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: {},
-          clientInfo: { name: "gray-magpie", version: "0.1.1" },
+          clientInfo: { name: "gray-magpie", version: pkg.version },
         },
       });
     });

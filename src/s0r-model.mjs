@@ -22,6 +22,7 @@ import { join, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { defaultPluginCacheDir, findOrtPath, resolveWeightsFiles } from "./s0r-scanner.mjs";
+import pkg from "../package.json" with { type: "json" };
 
 export const DEFAULT_S0R_HF_REPO = "gray-ai/s0r-small";
 export const DEFAULT_S0R_HF_ENDPOINT = "https://huggingface.co";
@@ -33,7 +34,7 @@ const LOCAL_MODEL_FILE = "s0r-small.onnx";
 const LOCAL_TOKENIZER_FILE = "tokenizer.json";
 const LOCAL_CONFIG_FILE = "config.json";
 const MANIFEST_FILE = "manifest.json";
-const USER_AGENT = "gray-magpie/0.1.1 (s0r-model)";
+const USER_AGENT = `gray-magpie/${pkg.version} (s0r-model)`;
 
 const COMMIT_SHA_RE = /^[a-f0-9]{40}$/i;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
