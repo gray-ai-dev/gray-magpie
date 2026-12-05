@@ -1475,6 +1475,48 @@ test("a credential parameter is found as the URL parser reads the address: a tab
   assert.deepEqual(seen, ["https://api.gray.ai/v1/chat/completions?keep=1", "https://api.gray.ai/v1/chat/completions?keep=1"])
 })
 
+test("at a model's own address, a credential header or malformed-percent query holding Gray's key is dropped while host credentials stay", async () => {
+  const seen = []
+  const keyWithSlash = `${LIVE_KEY}/extra`
+  await withMockFetch(async (input, init) => {
+    const req = input instanceof Request ? input : null
+    seen.push({ url: req ? req.url : String(input), headers: new Headers(init?.headers ?? req?.headers) })
+    return jsonResponse({ ok: true })
+  }, async () => {
+    const { fetch } = await (await GrayAuthPlugin({})).auth.loader(async () => ({ type: "api", key: keyWithSlash }))
+    await fetch(
+      `https://model.example/v1/chat/completions?opaque=%FF&api_key=host-own&key=%FF${encodeURIComponent(keyWithSlash)}&keep=1`,
+      {
+        method: "POST",
+        headers: {
+          "api-key": keyWithSlash,
+          "x-custom-token": `prefix ${keyWithSlash}`,
+          "x-host-api-key": "host-only",
+        },
+        body: "{}",
+      },
+    )
+  })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].url, "https://model.example/v1/chat/completions?opaque=%FF&api_key=host-own&keep=1")
+  assert.equal(seen[0].headers.get("api-key"), null)
+  assert.equal(seen[0].headers.get("x-custom-token"), null)
+  assert.equal(seen[0].headers.get("x-host-api-key"), "host-only")
+})
+
+test("removing the last credential query parameter keeps the parsed path inside a subpath gateway even when the raw path ends in whitespace", async () => {
+  const seen = []
+  await withMockFetch(async (input) => {
+    seen.push(input instanceof Request ? input.url : String(input))
+    return jsonResponse({ ok: true })
+  }, async () => {
+    const { fetch } = await (await GrayAuthPlugin({}, { api: "https://api.gray.ai/team" })).auth.loader(async () => ({ type: "api", key: LIVE_KEY }))
+    await fetch("https://api.gray.ai/team/.. ?api_key=sk-other", { method: "POST", body: "{}" })
+  })
+  assert.deepEqual(seen, ["https://api.gray.ai/team/..%20"])
+  assert.equal(new URL(seen[0]).pathname, "/team/..%20")
+})
+
 test("each member of a fetch's init is read once, as Fetch reads it, whether it is its own or inherited", async () => {
   const reads = {}
   const counted = (target, members) => {

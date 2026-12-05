@@ -304,7 +304,7 @@ export async function discoverLocalGray({ dataDir, timeoutMs = PROBE_TIMEOUT_MS,
 }
 
 /** Whether a client's overview says whether its routing is on (`routing: { enabled }`). */
-const saysRouting = (overview) => typeof overview?.routing === "object" && overview.routing !== null
+const saysRouting = (overview) => typeof overview?.routing?.enabled === "boolean"
 
 /**
  * The plugin's own record of the ports the client was confirmed on (by a probe), one a line, only

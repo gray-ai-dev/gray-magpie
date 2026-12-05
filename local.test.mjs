@@ -2116,7 +2116,7 @@ const BY_NAME = {
 const SENT_QUERY = `?label=a%20b&opaque=%FF&plus=a+b&api_key=sk-other&Access_Token=tok-other&key=${KEY}&keep=1`
 const QUERY_WITHOUT_CREDENTIALS = "?label=a%20b&opaque=%FF&plus=a+b&keep=1"
 const QUERY_WITHOUT_GRAY_KEY = "?label=a%20b&opaque=%FF&plus=a+b&api_key=sk-other&Access_Token=tok-other&keep=1"
-const SENT_BODY = '{"model":"m"}'
+const SENT_BODY = '{  "model" : "m" , "stream" : false  }'
 const UNREADABLE = { type: "api", key: "sk-not-gray" }
 
 const straightTo = async (account) => (await (await GrayAuthPlugin({}, { localDataDir: join(ROOT, "no-client") })).auth.loader(async () => account)).fetch
@@ -2222,6 +2222,26 @@ test("a client whose overview says whether its routing is on is not asked for it
     ["the overview says on", {}, true, true, false],
     ["the overview says off", { routing: { enabled: false } }, false, true, false],
     ["routing on, the overview does not say", { overviewSaysRouting: false }, true, false, true],
+    [
+      "routing on, the overview has routing without a boolean enabled",
+      {
+        overview: (_req, res, { proxyPort, proxyToken }) => {
+          res.writeHead(200, { "content-type": "application/json" })
+          res.end(
+            JSON.stringify({
+              proxy: { listening: true, host: "127.0.0.1", port: proxyPort },
+              upstreamBaseUrl: ORIGIN,
+              connection: { configured: true, upstreamBaseUrl: ORIGIN },
+              genericSetup: { baseUrl: `http://127.0.0.1:${proxyPort}`, localProxyToken: proxyToken },
+              routing: {},
+            }),
+          )
+        },
+      },
+      true,
+      false,
+      true,
+    ],
     ["a released client, no routing", { routing: null }, false, false, true],
   ]) {
     const local = await startFakeLocal(t, options)

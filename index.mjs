@@ -746,8 +746,8 @@ function formatUsage(data, { auth, cardActions } = {}) {
 //     query     every credential parameter
 //     redirect  never followed: the request ends with 502
 //   A model's own address
-//     headers   every x-magpie-*; Gray's local-only ids; the names that are never the host's; an
-//               auth header that holds Gray's key
+//     headers   every x-magpie-*; Gray's local-only ids; the names that are never the host's; any
+//               auth or credential header that holds Gray's key
 //     query     a credential parameter that holds Gray's key
 //     redirect  followed as the host asked
 //
@@ -812,7 +812,7 @@ function outgoing(to, url, h, { key = "", keepSession = false, keepLocalIds = fa
     if (LOCAL_ONLY_HEADERS.has(name)) return !(to === TO_CLIENT && keepLocalIds)
     if (NEVER_THE_HOSTS.has(name)) return true
     if (AUTH_HEADERS.includes(name)) return to === TO_MODEL && holdsKey(h.get(name))
-    return to !== TO_MODEL && credentialName(name)
+    return credentialName(name) && (to !== TO_MODEL || holdsKey(h.get(name)))
   }
   for (const name of [...h.keys()]) if (removed(name)) h.delete(name)
   return withoutParams(url, (name, value) => CREDENTIAL_PARAMS.has(name) && (to !== TO_MODEL || holdsKey(value)))
@@ -820,8 +820,9 @@ function outgoing(to, url, h, { key = "", keepSession = false, keepLocalIds = fa
 
 /**
  * `url` with the query parameters `cut(name, value)` picks cut out of its query as written: every
- * other byte, of the query and of the rest, as it came. A name is read decoded and in lower case,
- * a value decoded. The address is read as the URL parser reads it, with no ASCII tab or line break.
+ * other byte of the query stays as it came. When any parameter is cut, the origin and path are
+ * serialized through URL so removing the last parameter cannot expose trailing path whitespace
+ * that changes what Fetch parses. A name is read decoded and in lower case, a value decoded.
  */
 function withoutParams(given, cut) {
   const url = given.replace(/[\t\n\r]/g, "")
@@ -835,15 +836,20 @@ function withoutParams(given, cut) {
     return !cut(decoded(eq < 0 ? pair : pair.slice(0, eq)).toLowerCase(), eq < 0 ? "" : decoded(pair.slice(eq + 1)))
   })
   if (kept.length === pairs.length) return url
-  return `${url.slice(0, start)}${kept.length > 0 ? `?${kept.join("&")}` : ""}${url.slice(end)}`
+  let head = url.slice(0, start)
+  try {
+    const u = new URL(url)
+    u.search = ""
+    u.hash = ""
+    head = u.toString()
+  } catch {
+    // Unparseable URL: keep the raw prefix before `?`.
+  }
+  return `${head}${kept.length > 0 ? `?${kept.join("&")}` : ""}${url.slice(end)}`
 }
 
 function decoded(part) {
-  try {
-    return decodeURIComponent(part.replaceAll("+", " "))
-  } catch {
-    return part
-  }
+  return new URLSearchParams(`k=${part}`).get("k") ?? part
 }
 
 // The members of a RequestInit, which Fetch reads alike whether an init holds them as its own,
