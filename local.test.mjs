@@ -2296,11 +2296,16 @@ test("a request to a model's own address goes as the host made it: a Request fol
   const resStripped = await fetch(new Request(`${model.url}/v1/chat/completions?access_token=${KEY}&label=a%20b`, { method: "POST", headers: { "content-type": "application/json" }, body: SENT_BODY }))
   assert.equal(resStripped.status, 200)
   assert.deepEqual(await resStripped.json(), { body: SENT_BODY })
+  const resKeepalive = await fetch(new Request(`${model.url}/v1/chat/completions?access_token=${KEY}&label=a%20b`, { method: "POST", keepalive: true, headers: { "content-type": "application/json" }, body: SENT_BODY }))
+  assert.equal(resKeepalive.status, 200)
+  assert.deepEqual(await resKeepalive.json(), { body: SENT_BODY })
   assert.deepEqual(
     model.received.map((r) => [r.method, r.url, r.body]),
     [
       ["POST", "/v1/chat/completions?api_key=its-own&label=a%20b", SENT_BODY],
       ["POST", "/v1/moved?api_key=its-own&label=a%20b", SENT_BODY],
+      ["POST", "/v1/chat/completions?label=a%20b", SENT_BODY],
+      ["POST", "/v1/moved?label=a%20b", SENT_BODY],
       ["POST", "/v1/chat/completions?label=a%20b", SENT_BODY],
       ["POST", "/v1/moved?label=a%20b", SENT_BODY],
     ],

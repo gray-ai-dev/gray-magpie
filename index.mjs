@@ -427,8 +427,7 @@ async function requestInit(req, given, headers, { replayable = false } = {}) {
   }
   if (init.body !== undefined && init.body !== null) sent.duplex = init.duplex ?? "half"
   else if (req.body === null) delete sent.body
-  else if (sent.keepalive) sent.body = await req.arrayBuffer()
-  else if (replayable) sent.body = new Blob([await req.arrayBuffer()])
+  else if (sent.keepalive || replayable) sent.body = new Blob([await req.arrayBuffer()])
   else {
     sent.body = req.body
     sent.duplex = "half"
