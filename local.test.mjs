@@ -2280,7 +2280,7 @@ test("where a request goes decides what it loses, whichever transport sends it a
   }
 })
 
-test("a request to a model's own address goes as the host made it: a Request with the agent's own query is not rebuilt, so a 307 is followed with its body", async (t) => {
+test("a request to a model's own address goes as the host made it: a Request follows a 307 with its body whether or not a Gray key was stripped from its query", async (t) => {
   const model = await startServer(t, (req, res, record) => {
     if (req.url.startsWith("/v1/chat/completions")) {
       res.writeHead(307, { location: `/v1/moved${req.url.slice(req.url.indexOf("?"))}` })
@@ -2293,11 +2293,16 @@ test("a request to a model's own address goes as the host made it: a Request wit
   const res = await fetch(new Request(`${model.url}/v1/chat/completions?api_key=its-own&label=a%20b`, { method: "POST", headers: { "content-type": "application/json" }, body: SENT_BODY }))
   assert.equal(res.status, 200)
   assert.deepEqual(await res.json(), { body: SENT_BODY })
+  const resStripped = await fetch(new Request(`${model.url}/v1/chat/completions?access_token=${KEY}&label=a%20b`, { method: "POST", headers: { "content-type": "application/json" }, body: SENT_BODY }))
+  assert.equal(resStripped.status, 200)
+  assert.deepEqual(await resStripped.json(), { body: SENT_BODY })
   assert.deepEqual(
     model.received.map((r) => [r.method, r.url, r.body]),
     [
       ["POST", "/v1/chat/completions?api_key=its-own&label=a%20b", SENT_BODY],
       ["POST", "/v1/moved?api_key=its-own&label=a%20b", SENT_BODY],
+      ["POST", "/v1/chat/completions?label=a%20b", SENT_BODY],
+      ["POST", "/v1/moved?label=a%20b", SENT_BODY],
     ],
   )
 })

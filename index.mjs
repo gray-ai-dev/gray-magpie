@@ -409,7 +409,7 @@ function redirected(status, who = "Gray Local") {
  * new Request(url, req), which takes the Request's body as a stream before init applies and so
  * fails on a keepalive Request.
  */
-async function requestInit(req, given, headers) {
+async function requestInit(req, given, headers, { replayable = false } = {}) {
   const init = Object.fromEntries(Object.entries(given).filter(([, value]) => value !== undefined))
   const sent = {
     method: req.method,
@@ -427,7 +427,7 @@ async function requestInit(req, given, headers) {
   }
   if (init.body !== undefined && init.body !== null) sent.duplex = init.duplex ?? "half"
   else if (req.body === null) delete sent.body
-  else if (sent.keepalive) sent.body = await req.arrayBuffer()
+  else if (sent.keepalive || replayable) sent.body = await req.arrayBuffer()
   else {
     sent.body = req.body
     sent.duplex = "half"
@@ -438,12 +438,14 @@ async function requestInit(req, given, headers) {
 /**
  * A request sent on by globalThis.fetch (so Magpie's per-account proxy wrapper applies) to `url`,
  * with the headers `h`, and `extra` over its init: a Request as it is when `url` is its own,
- * else rebuilt there (requestInit).
+ * else rebuilt there (requestInit, buffering the body when redirects may be followed so a 307/308
+ * can replay it).
  */
 async function sendOn(url, req, init, h, extra = {}) {
   if (!req) return globalThis.fetch(url, { ...init, headers: h, ...extra })
   if (url === req.url) return globalThis.fetch(req, { ...init, headers: h, ...extra })
-  return globalThis.fetch(url, { ...(await requestInit(req, init, h)), ...extra })
+  const merged = { ...init, ...extra }
+  return globalThis.fetch(url, await requestInit(req, merged, h, { replayable: (merged.redirect ?? req.redirect) !== "manual" }))
 }
 
 /** A request sent on to Gray's address (sendOn), which follows no redirect: one ends it with 502. */
@@ -825,27 +827,37 @@ function outgoing(to, url, h, { key = "", keepSession = false, keepLocalIds = fa
  * that changes what Fetch parses. A name is read decoded and in lower case, a value decoded.
  */
 function withoutParams(given, cut) {
-  const url = given.replace(/[\t\n\r]/g, "")
-  const hash = url.indexOf("#")
-  const start = url.indexOf("?")
-  if (start < 0 || (hash >= 0 && hash < start)) return url
-  const end = hash < 0 ? url.length : hash
-  const pairs = url.slice(start + 1, end).split("&")
+  let parsed = null
+  try {
+    parsed = new URL(given)
+  } catch {
+    // Unparseable URL: fall back to raw string slicing below.
+  }
+  let query, head, tail
+  if (parsed) {
+    if (!parsed.search) return given
+    query = parsed.search.slice(1)
+    tail = parsed.hash
+    parsed.search = ""
+    parsed.hash = ""
+    head = parsed.toString()
+  } else {
+    const url = given.replace(/[\t\n\r]/g, "")
+    const hash = url.indexOf("#")
+    const start = url.indexOf("?")
+    if (start < 0 || (hash >= 0 && hash < start)) return url
+    const end = hash < 0 ? url.length : hash
+    query = url.slice(start + 1, end)
+    head = url.slice(0, start)
+    tail = url.slice(end)
+  }
+  const pairs = query.split("&")
   const kept = pairs.filter((pair) => {
     const eq = pair.indexOf("=")
     return !cut(decoded(eq < 0 ? pair : pair.slice(0, eq)).toLowerCase(), eq < 0 ? "" : decoded(pair.slice(eq + 1)))
   })
-  if (kept.length === pairs.length) return url
-  let head = url.slice(0, start)
-  try {
-    const u = new URL(url)
-    u.search = ""
-    u.hash = ""
-    head = u.toString()
-  } catch {
-    // Unparseable URL: keep the raw prefix before `?`.
-  }
-  return `${head}${kept.length > 0 ? `?${kept.join("&")}` : ""}${url.slice(end)}`
+  if (kept.length === pairs.length) return given
+  return `${head}${kept.length > 0 ? `?${kept.join("&")}` : ""}${tail}`
 }
 
 function decoded(part) {

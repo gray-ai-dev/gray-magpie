@@ -1512,9 +1512,14 @@ test("removing the last credential query parameter keeps the parsed path inside 
   }, async () => {
     const { fetch } = await (await GrayAuthPlugin({}, { api: "https://api.gray.ai/team" })).auth.loader(async () => ({ type: "api", key: LIVE_KEY }))
     await fetch("https://api.gray.ai/team/.. ?api_key=sk-other", { method: "POST", body: "{}" })
+    await fetch("https://api.gray.ai/team/v1/chat/completions?label=demo &api_key=sk-other", { method: "POST", body: "{}" })
   })
-  assert.deepEqual(seen, ["https://api.gray.ai/team/..%20"])
+  assert.deepEqual(seen, [
+    "https://api.gray.ai/team/..%20",
+    "https://api.gray.ai/team/v1/chat/completions?label=demo%20",
+  ])
   assert.equal(new URL(seen[0]).pathname, "/team/..%20")
+  assert.equal(new URL(seen[1]).searchParams.get("label"), "demo ")
 })
 
 test("each member of a fetch's init is read once, as Fetch reads it, whether it is its own or inherited", async () => {
