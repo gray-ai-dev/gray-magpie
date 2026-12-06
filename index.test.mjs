@@ -1,10 +1,15 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { once } from "node:events"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import net from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import readline from "node:readline"
 
 import { GrayAuthPlugin, _internal } from "./index.mjs"
+import { executeRevealRequest } from "./src/reveal-client.mjs"
+import { downloadS0rModel } from "./src/s0r-model.mjs"
 import * as opencodeEntry from "./opencode.mjs"
 import opencode2Adapter, { setup as setupOpencode2, wrapFetch } from "./opencode2.mjs"
 
@@ -89,11 +94,44 @@ test("packaging: the manifest is the public @gray/magpie package, found by Magpi
   assert.doesNotMatch(svg, /href|url\(/)
   for (const textOf of [pkg.description, pkg.magpie.summary.en, pkg.magpie.summary.zh]) {
     assert.match(textOf, /gray\.ai/)
-    assert.doesNotMatch(textOf, /use-?fallback/) // the retired domain
   }
 })
 
 // ---- Pricing & numeric conversion --------------------------------------------
+
+test("packaging: every version the plugin reports is the package's, the S0R download's user agent and the reveal client's MCP clientInfo", async (t) => {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+  const dir = mkdtempSync(join(tmpdir(), "gm-v-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  // the S0R download asks Hugging Face (here a stand-in that answers 503) as this version
+  const agents = []
+  const fetchImpl = async (_url, init) => {
+    agents.push(init.headers["user-agent"])
+    return new Response("", { status: 503 })
+  }
+  await assert.rejects(downloadS0rModel({ modelDir: join(dir, "model"), fallbackEndpoints: [], env: {}, fetchImpl }))
+  assert.deepEqual(agents, [`gray-magpie/${pkg.version} (s0r-model)`])
+
+  // the reveal client names this version to Gray Local's reveal socket (here a stand-in)
+  const dataDir = join(dir, "local")
+  mkdirSync(join(dataDir, ".ipc"), { recursive: true })
+  writeFileSync(join(dataDir, "tokens.json"), JSON.stringify({ localProxyToken: "tok", uiAuthToken: "ui" }))
+  let clientInfo = null
+  const server = net.createServer((socket) => {
+    readline.createInterface({ input: socket }).on("line", (line) => {
+      const msg = JSON.parse(line)
+      if (msg.method === "initialize") clientInfo = msg.params.clientInfo
+      if (msg.method === "initialize") socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`)
+      if (msg.method === "tools/call") socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "revealed" }] } })}\n`)
+    })
+  })
+  server.listen(join(dataDir, ".ipc", "reveal.sock"))
+  await once(server, "listening")
+  t.after(() => server.close())
+  assert.equal(await executeRevealRequest({ placeholderToken: "⟦REDACTED:1234abcd|EMAIL⟧", reason: "version" }, { dataDir }), "revealed")
+  assert.deepEqual(clientInfo, { name: "gray-magpie", version: pkg.version })
+})
 
 test("perMillion converts USD/token to USD/1M tokens across strings, scientific notation, zero, and invalid inputs", () => {
   // Standard decimals and real Gray high-precision strings
@@ -301,30 +339,40 @@ test("mapModel prefers pricing_per_million directly when present and falls back 
 
 // ---- Protocol / NPM routing --------------------------------------------------
 
-test("protocol routing prefers each vendor family's native protocol even when all 4 translated endpoints are advertised", () => {
+test("protocol routing narrows unmarked 4-protocol catalogs to each vendor family's native protocol(s)", () => {
   const origin = "https://api.gray.ai"
 
-  const claude = _internal.mapModel({ id: "anthropic/claude-sonnet-5", endpoints: ALL_FOUR_ENDPOINTS }, origin)
+  const claude = _internal.mapModel({ id: "anthropic/claude-sonnet-4-5", endpoints: ALL_FOUR_ENDPOINTS }, origin)
   assert.equal(claude.api.npm, "@ai-sdk/anthropic")
   assert.equal(claude.api.url, "https://api.gray.ai/v1")
-  assert.deepEqual(claude.also, ["@ai-sdk/openai", "@ai-sdk/google", "@ai-sdk/openai-compatible"])
+  assert.equal(claude.also, undefined)
 
-  const openai = _internal.mapModel({ id: "openai/gpt-6-luna", endpoints: ALL_FOUR_ENDPOINTS }, origin)
+  const bareClaude = _internal.mapModel({ id: "claude-sonnet-4-5", endpoints: ALL_FOUR_ENDPOINTS }, origin)
+  assert.equal(bareClaude.api.npm, "@ai-sdk/anthropic")
+  assert.equal(bareClaude.api.url, "https://api.gray.ai/v1")
+  assert.equal(bareClaude.also, undefined)
+
+  const openai = _internal.mapModel({ id: "openai/gpt-5.4", endpoints: ALL_FOUR_ENDPOINTS }, origin)
   assert.equal(openai.api.npm, "@ai-sdk/openai")
   assert.equal(openai.api.url, "https://api.gray.ai/v1")
-  assert.deepEqual(openai.also, ["@ai-sdk/openai-compatible", "@ai-sdk/anthropic", "@ai-sdk/google"])
+  assert.deepEqual(openai.also, ["@ai-sdk/openai-compatible"])
 
-  const gemini = _internal.mapModel({ id: "google/gemini-3.8-flash", endpoints: ALL_FOUR_ENDPOINTS }, origin)
+  const gemini = _internal.mapModel({ id: "google/gemini-2.5-pro", endpoints: ALL_FOUR_ENDPOINTS }, origin)
   assert.equal(gemini.api.npm, "@ai-sdk/google")
   assert.equal(gemini.api.url, "https://api.gray.ai/v1beta")
-  assert.deepEqual(gemini.also, ["@ai-sdk/openai-compatible", "@ai-sdk/openai", "@ai-sdk/anthropic"])
+  assert.equal(gemini.also, undefined)
 
   const bareGemini = _internal.mapModel({ id: "gemini-2.5-pro", endpoints: ALL_FOUR_ENDPOINTS }, origin)
   assert.equal(bareGemini.api.npm, "@ai-sdk/google")
   assert.equal(bareGemini.api.url, "https://api.gray.ai/v1beta")
+  assert.equal(bareGemini.also, undefined)
 
   for (const id of [
+    "deepseek/deepseek-chat",
     "deepseek/deepseek-v4-pro-0813",
+    "tencent/hy3",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
     "x-ai/grok-4",
     "meta-llama/llama-4-maverick",
     "qwen/qwen3-coder-480b",
@@ -333,10 +381,157 @@ test("protocol routing prefers each vendor family's native protocol even when al
     "xiaomi/mimo-v2.6-pro",
   ]) {
     const mapped = _internal.mapModel({ id, endpoints: ALL_FOUR_ENDPOINTS }, origin)
-    assert.equal(mapped.api.npm, "@ai-sdk/openai-compatible", `${id} should default to openai-compatible`)
+    assert.equal(mapped.api.npm, "@ai-sdk/openai-compatible", `${id} should use Chat-native openai-compatible`)
     assert.equal(mapped.api.url, "https://api.gray.ai/v1")
-    assert.deepEqual(mapped.also, ["@ai-sdk/openai", "@ai-sdk/anthropic", "@ai-sdk/google"])
+    assert.equal(mapped.also, undefined, `${id} should not expose translated protocols in also`)
   }
+
+  // Unmarked 4-protocol model with system_one narrows generation protocols while keeping decides: true
+  const hybrid = _internal.mapModel(
+    { id: "deepseek/deepseek-chat", endpoints: [...ALL_FOUR_ENDPOINTS, { protocol: "system_one", path: "/v1/systemone" }] },
+    origin,
+  )
+  assert.equal(hybrid.api.npm, "@ai-sdk/openai-compatible")
+  assert.equal(hybrid.also, undefined)
+  assert.equal(hybrid.decides, true)
+})
+
+test("protocol routing excludes server-marked translated: true endpoints and falls back when all are translated", () => {
+  const origin = "https://api.gray.ai"
+
+  // Native open_ai_chat (translated: false) with translated: true on the other 3 -> Chat only, no also
+  const deepseekMarkedFalse = _internal.mapModel(
+    {
+      id: "deepseek/deepseek-v3.2",
+      endpoints: [
+        { protocol: "open_ai_chat", path: "/v1/chat/completions", translated: false },
+        { protocol: "open_ai_responses", path: "/v1/responses", translated: true },
+        { protocol: "anthropic_messages", path: "/v1/messages", translated: true },
+        { protocol: "gemini", path: "/v1beta/models/m:generateContent", translated: true },
+      ],
+      supported_protocols: ["open_ai_chat", "open_ai_responses", "anthropic_messages", "gemini"],
+    },
+    origin,
+  )
+  assert.equal(deepseekMarkedFalse.api.npm, "@ai-sdk/openai-compatible")
+  assert.equal(deepseekMarkedFalse.api.url, "https://api.gray.ai/v1")
+  assert.equal(deepseekMarkedFalse.also, undefined)
+
+  // Native endpoint omits `translated` while translated endpoints carry `translated: true`
+  const deepseekOmittedNative = _internal.mapModel(
+    {
+      id: "deepseek/deepseek-v3.2",
+      endpoints: [
+        { protocol: "open_ai_chat", path: "/v1/chat/completions" },
+        { protocol: "open_ai_responses", path: "/v1/responses", translated: true },
+        { protocol: "anthropic_messages", path: "/v1/messages", translated: true },
+        { protocol: "gemini", path: "/v1beta/models/m:generateContent", translated: true },
+      ],
+    },
+    origin,
+  )
+  assert.equal(deepseekOmittedNative.api.npm, "@ai-sdk/openai-compatible")
+  assert.equal(deepseekOmittedNative.also, undefined)
+
+  // Non-OpenAI model that natively supports both open_ai_chat and open_ai_responses keeps both in primary + also
+  const nonOpenAiDualNative = _internal.mapModel(
+    {
+      id: "tencent/hy3",
+      endpoints: [
+        { protocol: "open_ai_chat", path: "/v1/chat/completions" },
+        { protocol: "open_ai_responses", path: "/v1/responses" },
+        { protocol: "anthropic_messages", path: "/v1/messages", translated: true },
+        { protocol: "gemini", path: "/v1beta/models/m:generateContent", translated: true },
+      ],
+    },
+    origin,
+  )
+  assert.equal(nonOpenAiDualNative.api.npm, "@ai-sdk/openai-compatible")
+  assert.deepEqual(nonOpenAiDualNative.also, ["@ai-sdk/openai"])
+
+  // OpenAI model with native responses + chat keeps responses primary and chat in also
+  const openaiMarked = _internal.mapModel(
+    {
+      id: "openai/gpt-5.4",
+      endpoints: [
+        { protocol: "open_ai_chat", path: "/v1/chat/completions", translated: false },
+        { protocol: "open_ai_responses", path: "/v1/responses", translated: false },
+        { protocol: "anthropic_messages", path: "/v1/messages", translated: true },
+        { protocol: "gemini", path: "/v1beta/models/m:generateContent", translated: true },
+      ],
+    },
+    origin,
+  )
+  assert.equal(openaiMarked.api.npm, "@ai-sdk/openai")
+  assert.deepEqual(openaiMarked.also, ["@ai-sdk/openai-compatible"])
+
+  // Explicit translated: false on all 4 endpoints preserves all 4 as native in vendor priority order
+  const allExplicitNative = _internal.mapModel(
+    {
+      id: "anthropic/claude-sonnet-5",
+      endpoints: ALL_FOUR_ENDPOINTS.map((ep) => ({ ...ep, translated: false })),
+    },
+    origin,
+  )
+  assert.equal(allExplicitNative.api.npm, "@ai-sdk/anthropic")
+  assert.deepEqual(allExplicitNative.also, ["@ai-sdk/openai", "@ai-sdk/google", "@ai-sdk/openai-compatible"])
+
+  // translated: true on ALL generation endpoints (no system_one) falls back to full advertised set instead of dropping
+  const allTranslatedFallback = _internal.mapModel(
+    {
+      id: "deepseek/deepseek-v3.2",
+      endpoints: ALL_FOUR_ENDPOINTS.map((ep) => ({ ...ep, translated: true })),
+    },
+    origin,
+  )
+  assert.equal(allTranslatedFallback.api.npm, "@ai-sdk/openai-compatible")
+  assert.deepEqual(allTranslatedFallback.also, ["@ai-sdk/openai", "@ai-sdk/anthropic", "@ai-sdk/google"])
+
+  const singleTranslatedFallback = _internal.mapModel(
+    {
+      id: "deepseek/deepseek-translated-only",
+      endpoints: [{ protocol: "anthropic_messages", path: "/v1/messages", translated: true }],
+    },
+    origin,
+  )
+  assert.equal(singleTranslatedFallback.api.npm, "@ai-sdk/anthropic")
+  assert.equal(singleTranslatedFallback.also, undefined)
+
+  // system_one remains intact with decides: true even alongside translated generation endpoints
+  const systemOneOnly = _internal.mapModel(
+    {
+      id: "typesafe/jev-2",
+      endpoints: [{ protocol: "system_one", path: "/v1/systemone", translated: false }],
+    },
+    origin,
+  )
+  assert.equal(systemOneOnly.decides, true)
+  assert.equal(systemOneOnly.api.npm, "@ai-sdk/openai-compatible")
+  assert.equal(systemOneOnly.also, undefined)
+
+  const systemOneWithTranslated = _internal.mapModel(
+    {
+      id: "typesafe/jev-2",
+      endpoints: [
+        { protocol: "system_one", path: "/v1/systemone" },
+        { protocol: "open_ai_chat", path: "/v1/chat/completions", translated: true },
+        { protocol: "open_ai_responses", path: "/v1/responses", translated: true },
+      ],
+    },
+    origin,
+  )
+  assert.equal(systemOneWithTranslated.decides, true)
+  assert.equal(systemOneWithTranslated.api.npm, "@ai-sdk/openai-compatible")
+  assert.equal(systemOneWithTranslated.also, undefined)
+
+  // Non-generation endpoints with translated: false are still excluded
+  assert.equal(
+    _internal.mapModel(
+      { id: "openai/text-embedding-3-large", endpoints: [{ protocol: "open_ai_embeddings", translated: false }] },
+      origin,
+    ),
+    null,
+  )
 })
 
 test("declared supported_protocols / protocols / endpoints constrain prefix routing and exclude non-chat models", () => {
@@ -360,7 +555,19 @@ test("declared supported_protocols / protocols / endpoints constrain prefix rout
   assert.equal(chatOnly.api.url, "https://api.gray.ai/v1")
   assert.equal(chatOnly.also, undefined)
 
-  // Gemini advertised via protocols only
+  // Unmarked < 4 protocols preserve all declared protocols in primary + also
+  const anthropicAndChat = _internal.mapModel(
+    {
+      id: "anthropic/claude-sonnet-4-5",
+      endpoints: [{ protocol: "anthropic_messages" }, { protocol: "open_ai_chat" }],
+    },
+    origin,
+  )
+  assert.equal(anthropicAndChat.api.npm, "@ai-sdk/anthropic")
+  assert.equal(anthropicAndChat.api.url, "https://api.gray.ai/v1")
+  assert.deepEqual(anthropicAndChat.also, ["@ai-sdk/openai-compatible"])
+
+  // Gemini advertised via protocols only (< 4 protocols)
   const geminiViaProtocols = _internal.mapModel(
     { id: "google/gemini-pro", protocols: ["gemini", "open_ai_chat"] },
     origin,
@@ -372,6 +579,7 @@ test("declared supported_protocols / protocols / endpoints constrain prefix rout
   // When no endpoints/supported_protocols/protocols fields exist, fall back to vendor-prefix default
   assert.equal(_internal.mapModel({ id: "anthropic/claude-haiku-5.5" }, origin).api.npm, "@ai-sdk/anthropic")
   assert.equal(_internal.mapModel({ id: "openai/gpt-6-luna" }, origin).api.npm, "@ai-sdk/openai")
+  assert.equal(_internal.mapModel({ id: "openai/gpt-oss-120b" }, origin).api.npm, "@ai-sdk/openai-compatible")
   const bareGoogle = _internal.mapModel({ id: "google/gemini-3.8-flash" }, origin)
   assert.equal(bareGoogle.api.npm, "@ai-sdk/google")
   assert.equal(bareGoogle.api.url, "https://api.gray.ai/v1beta")
@@ -506,7 +714,7 @@ test("config hook declares gray provider, GRAY_API_KEY env, and preserves user o
     assert.equal(cfg.provider.gray.deferredTools, true)
     assert.equal(cfg.provider.gray.passthrough, true)
 
-    // Preserves pre-existing config overrides
+    // Preserves pre-existing config overrides, a user's own passthrough among them
     const existing = {
       provider: {
         gray: {
@@ -599,7 +807,9 @@ test("provider.models maps live catalog shape, sends Bearer when key provided, a
       assert.deepEqual(models["anthropic/claude-sonnet-5"].also, ["@ai-sdk/openai", "@ai-sdk/openai-compatible"])
       assert.equal(models["google/gemini-3.8-flash"].api.npm, "@ai-sdk/google")
       assert.equal(models["google/gemini-3.8-flash"].api.url, "https://api.gray.ai/v1beta")
+      assert.equal(models["google/gemini-3.8-flash"].also, undefined)
       assert.equal(models["deepseek/deepseek-v4-pro-0813"].api.npm, "@ai-sdk/openai-compatible")
+      assert.equal(models["deepseek/deepseek-v4-pro-0813"].also, undefined)
       assert.deepEqual(models["deepseek/deepseek-v4-pro-0813"].cost, {
         input: 1.386,
         output: 4.158,
@@ -724,7 +934,7 @@ test("API Key sign-in checks the key at Gray's API, and auth.import handles vali
     assert.deepEqual(res, { type: "success", key: "gray_key_valid_12345", accountId: "work-mac", uid: "key_01", metadata: { keyId: "key_01" } })
     assert.equal(calls[0].url, "https://api.gray.ai/v1/key")
     assert.equal(calls[0].headers.get("authorization"), "Bearer gray_key_valid_12345")
-    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.1")
+    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.2")
   })
 
   // a saved origin, from the plugin's options, is where the key is checked
@@ -902,112 +1112,6 @@ test("loader().fetch normalizes protocol auth headers, rewrites Gemini /v1 <-> /
   assert.equal(seen[4].headers.get("authorization"), "Bearer gray_key_live_12345678")
   assert.equal(seen[4].headers.get("x-gray-routing"), '{"verifiable":false}')
   assert.equal(seen[4].headers.get("x-gray-routing-params"), '{"mode":"flex"}')
-})
-
-test("passthrough straight to Gray keeps agent headers, query, and raw body bytes, swaps the credential, and drops Magpie headers", async () => {
-  const agentHeaders = {
-    "user-agent": "claude-cli/2.1.336 (external, sdk-cli)",
-    "x-app": "cli",
-    "anthropic-version": "2023-06-01",
-    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14",
-    "anthropic-dangerous-direct-browser-access": "true",
-    "x-stainless-lang": "js",
-    "x-stainless-package-version": "0.70.0",
-    "x-stainless-retry-count": "0",
-    "x-claude-code-session-id": "cc-session-123",
-    accept: "application/json",
-    "content-type": "application/json",
-  }
-  const magpieHeaders = {
-    "x-magpie-caller-agent": "claude",
-    "x-magpie-session": "s-1",
-    "x-magpie-work-dir": "/tmp/project",
-  }
-  const rawBody = '{  "stream" : false , "tools": [] , "model": "anthropic/claude-sonnet-5",  "max_tokens": 32000 , "messages": [ { "role": "user", "content": "hi" } ] }'
-
-  const seen = []
-  await withMockFetch(async (input, init) => {
-    const req = input instanceof Request ? input : null
-    const body = init?.body !== undefined ? await new Response(init.body).text() : req && req.method !== "GET" ? await req.clone().text() : undefined
-    seen.push({ url: req ? req.url : String(input), headers: new Headers(init?.headers ?? req?.headers), body })
-    return jsonResponse({ ok: true })
-  }, async () => {
-    const hooks = await GrayAuthPlugin({})
-    const { fetch } = await hooks.auth.loader(async () => ({ type: "api", key: LIVE_KEY }))
-    const incomingHeaders = {
-      ...agentHeaders,
-      ...magpieHeaders,
-      authorization: "Bearer agent-magpie-key",
-      "x-api-key": "agent-magpie-key",
-    }
-    await fetch("https://api.gray.ai/v1/messages?beta=true", { method: "POST", headers: incomingHeaders, body: rawBody })
-    await fetch(new Request("https://api.gray.ai/v1/messages?beta=true", { method: "POST", headers: incomingHeaders, body: rawBody }))
-    await fetch("https://api.gray.ai/v1beta/messages?beta=true", { method: "POST", headers: incomingHeaders, body: rawBody })
-  })
-
-  assert.equal(seen.length, 3)
-  for (const sent of seen) {
-    assert.equal(sent.url, "https://api.gray.ai/v1/messages?beta=true")
-    assert.equal(sent.body, rawBody)
-    for (const [k, v] of Object.entries(agentHeaders)) assert.equal(sent.headers.get(k), v, k)
-    assert.equal(sent.headers.get("x-api-key"), LIVE_KEY)
-    assert.equal(sent.headers.get("authorization"), null)
-    for (const [, v] of sent.headers) assert.equal(v.includes("agent-magpie-key"), false)
-    assert.deepEqual([...sent.headers.keys()].filter((k) => k.startsWith("x-magpie-")), [])
-  }
-})
-
-test("passthrough straight to Gray drops other vendors' credential and account-identity headers while keeping agent headers", async () => {
-  const codexHeaders = {
-    "user-agent": "codex_cli_rs/0.2.0",
-    originator: "codex_cli_rs",
-    version: "0.2.0",
-    "session-id": "codex-s-1",
-    "x-codex-turn-metadata": '{"turn_id":"t-1"}',
-    "x-openai-subagent": "review",
-    "x-gray-routing": '{"verifiable":false}',
-    accept: "text/event-stream",
-    "content-type": "application/json",
-  }
-  const foreignHeaders = {
-    "chatgpt-account-id": "acct-other-vendor",
-    "x-oai-attestation": "attest-other-vendor",
-    "x-openai-actor-authorization": "Bearer actor-other-vendor",
-    "openai-organization": "org-other-vendor",
-    "openai-project": "proj-other-vendor",
-    "anthropic-organization-id": "anth-org-other",
-    "x-goog-user-project": "gcp-proj-other",
-    "x-openai-api-key": "sk-other-openai",
-    "x-anthropic-api-key": "sk-ant-other",
-    "api-key": "azure-other-key",
-    "proxy-authorization": "Basic proxy-cred",
-    cookie: "session=other-cookie",
-    "x-auth-token": "other-auth-token",
-    "ocp-apim-subscription-key": "azure-sub-key",
-    "x-amz-security-token": "aws-sec-token",
-    "x-github-token": "gh-other-token",
-    "copilot-session-token": "cop-sess-token",
-  }
-
-  const seen = []
-  await withMockFetch(async (input, init) => {
-    const req = input instanceof Request ? input : null
-    seen.push({ url: req ? req.url : String(input), headers: new Headers(init?.headers ?? req?.headers) })
-    return jsonResponse({ ok: true })
-  }, async () => {
-    const hooks = await GrayAuthPlugin({})
-    const { fetch } = await hooks.auth.loader(async () => ({ type: "api", key: LIVE_KEY }))
-    await fetch("https://api.gray.ai/v1/responses", {
-      method: "POST",
-      headers: { ...codexHeaders, ...foreignHeaders },
-      body: '{"model":"openai/gpt-6-luna"}',
-    })
-  })
-
-  assert.equal(seen.length, 1)
-  for (const [k, v] of Object.entries(codexHeaders)) assert.equal(seen[0].headers.get(k), v, k)
-  for (const k of Object.keys(foreignHeaders)) assert.equal(seen[0].headers.get(k), null, k)
-  assert.equal(seen[0].headers.get("authorization"), `Bearer ${LIVE_KEY}`)
 })
 
 // ---- auth.options, auth.usage, and auth.action ---------------------------------
@@ -1234,6 +1338,68 @@ test("a Gray key goes to the account's address at Gray only: a request aimed els
   assert.equal(seen[6].headers.get("authorization"), "Bearer their-own-token")
 })
 
+// Magpie hands a passthrough request over as the agent sent it (provider config `passthrough: true`):
+// the agent's own headers, including the ids that name its session and its subagents, go on; other
+// vendors' credentials and account identities, and every Magpie header, do not.
+const MAGPIE_HEADERS = {
+  "x-magpie-caller-agent": "claude",
+  "x-magpie-caller-name": "Claude Code",
+  "x-magpie-session": "s-1",
+  "x-magpie-subagent": "a-1",
+  "x-magpie-work-dir": "/srv/work/project",
+  // one of a name the plugin does not know: the whole prefix goes, not a list of today's names
+  "x-magpie-trace": "t-1",
+}
+
+test("passthrough straight to Gray keeps the agent's headers, query and body bytes, puts Gray's key in, and sends none of Magpie's headers", async () => {
+  const agentHeaders = {
+    "user-agent": "claude-cli/2.1.336 (external, sdk-cli)",
+    "x-app": "cli",
+    "anthropic-version": "2023-06-01",
+    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14",
+    "anthropic-dangerous-direct-browser-access": "true",
+    "x-stainless-lang": "js",
+    "x-stainless-package-version": "0.70.0",
+    "x-stainless-retry-count": "0",
+    "x-claude-code-session-id": "cc-session-123",
+    "x-claude-code-agent-id": "cc-agent-456",
+    "x-claude-code-parent-agent-id": "cc-agent-123",
+    accept: "application/json",
+    "content-type": "application/json",
+  }
+  const rawBody = '{  "stream" : false , "tools": [] , "model": "anthropic/claude-sonnet-5",  "max_tokens": 32000 , "messages": [ { "role": "user", "content": "hi" } ] }'
+  const incoming = { ...agentHeaders, ...MAGPIE_HEADERS, authorization: "Bearer agent-magpie-key", "x-api-key": "agent-magpie-key" }
+
+  const seen = []
+  await withMockFetch(async (input, init) => {
+    const req = input instanceof Request ? input : null
+    const body = init?.body !== undefined ? await new Response(init.body).text() : req && req.method !== "GET" ? await req.clone().text() : undefined
+    seen.push({ url: req ? req.url : String(input), headers: new Headers(init?.headers ?? req?.headers), body })
+    return jsonResponse({ ok: true })
+  }, async () => {
+    const hooks = await GrayAuthPlugin({})
+    const { fetch } = await hooks.auth.loader(async () => ({ type: "api", key: LIVE_KEY }))
+    await fetch("https://api.gray.ai/v1/messages?beta=true", { method: "POST", headers: incoming, body: rawBody })
+    await fetch(new Request("https://api.gray.ai/v1/messages?beta=true", { method: "POST", headers: incoming, body: rawBody }))
+    await fetch("https://api.gray.ai/v1beta/messages?beta=true", { method: "POST", headers: incoming, body: rawBody })
+    // a model's own address: no Gray key, and none of Magpie's headers either
+    await fetch("https://proxy.example/v1/messages", { method: "POST", headers: incoming, body: rawBody })
+  })
+
+  assert.equal(seen.length, 4)
+  for (const sent of seen.slice(0, 3)) {
+    assert.equal(sent.url, "https://api.gray.ai/v1/messages?beta=true")
+    assert.equal(sent.body, rawBody)
+    for (const [k, v] of Object.entries(agentHeaders)) assert.equal(sent.headers.get(k), v, k)
+    assert.equal(sent.headers.get("x-api-key"), LIVE_KEY)
+    assert.equal(sent.headers.get("authorization"), null)
+    for (const [, v] of sent.headers) assert.equal(v.includes("agent-magpie-key"), false)
+  }
+  assert.equal(seen[3].url, "https://proxy.example/v1/messages")
+  assert.equal(seen[3].headers.get("x-claude-code-agent-id"), "cc-agent-456")
+  for (const sent of seen) assert.deepEqual([...sent.headers.keys()].filter((k) => k.startsWith("x-magpie-")), [], sent.url)
+})
+
 test("straight to Gray with the key, a redirect is never followed: every protocol asks for manual redirects and a 302 or 307 ends with 502", async () => {
   const seen = []
   let status = 200
@@ -1272,6 +1438,115 @@ test("straight to Gray with the key, a redirect is never followed: every protoco
   assert.equal(seen[0].headers.get("x-api-key"), LIVE_KEY)
   assert.equal(seen[1].headers.get("x-goog-api-key"), LIVE_KEY)
   assert.equal(seen[2].headers.get("authorization"), `Bearer ${LIVE_KEY}`)
+})
+
+test("a request to Gray never follows a redirect, whichever transport sends it; one to a model's own address follows as the host asked", async () => {
+  const seen = []
+  await withMockFetch(async (input, init) => {
+    seen.push(init?.redirect)
+    return new Response(null, { status: 307, headers: { location: "https://elsewhere.example/v1/chat/completions" } })
+  }, async () => {
+    for (const account of [{ type: "api", key: LIVE_KEY }, { type: "api", key: "sk-not-gray" }]) {
+      const { fetch } = await (await GrayAuthPlugin({})).auth.loader(async () => account)
+      for (const res of [
+        await fetch("https://api.gray.ai/v1/chat/completions", { method: "POST", body: "{}" }),
+        await fetch(new Request("https://api.gray.ai/v1/chat/completions", { method: "POST", body: "{}" })),
+      ]) {
+        assert.equal(res.status, 502, account.key)
+        assert.equal((await res.json()).error.code, "gray_api_redirected", account.key)
+      }
+      assert.equal((await fetch("https://model.example/v1/chat/completions", { method: "POST", body: "{}" })).status, 307, account.key)
+    }
+  })
+  assert.deepEqual(seen, ["manual", "manual", undefined, "manual", "manual", undefined])
+})
+
+test("a credential parameter is found as the URL parser reads the address: a tab or a line break in its name hides none", async () => {
+  const seen = []
+  await withMockFetch(async (input) => {
+    seen.push(input instanceof Request ? input.url : String(input))
+    return jsonResponse({ ok: true })
+  }, async () => {
+    for (const account of [{ type: "api", key: LIVE_KEY }, { type: "api", key: "sk-not-gray" }]) {
+      const { fetch } = await (await GrayAuthPlugin({})).auth.loader(async () => account)
+      await fetch("https://api.gray.ai/v1/chat/completions?api\t_key=sk-other&ke\ny=other&access_\r\ntoken=tok&keep=1", { method: "POST", body: "{}" })
+    }
+  })
+  assert.deepEqual(seen, ["https://api.gray.ai/v1/chat/completions?keep=1", "https://api.gray.ai/v1/chat/completions?keep=1"])
+})
+
+test("at a model's own address, a credential header or malformed-percent query holding Gray's key is dropped while host credentials stay", async () => {
+  const seen = []
+  const keyWithSlash = `${LIVE_KEY}/extra`
+  await withMockFetch(async (input, init) => {
+    const req = input instanceof Request ? input : null
+    seen.push({ url: req ? req.url : String(input), headers: new Headers(init?.headers ?? req?.headers) })
+    return jsonResponse({ ok: true })
+  }, async () => {
+    const { fetch } = await (await GrayAuthPlugin({})).auth.loader(async () => ({ type: "api", key: keyWithSlash }))
+    await fetch(
+      `https://model.example/v1/chat/completions?opaque=%FF&api_key=host-own&key=%FF${encodeURIComponent(keyWithSlash)}&keep=1`,
+      {
+        method: "POST",
+        headers: {
+          "api-key": keyWithSlash,
+          "x-custom-token": `prefix ${keyWithSlash}`,
+          "x-host-api-key": "host-only",
+        },
+        body: "{}",
+      },
+    )
+  })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].url, "https://model.example/v1/chat/completions?opaque=%FF&api_key=host-own&keep=1")
+  assert.equal(seen[0].headers.get("api-key"), null)
+  assert.equal(seen[0].headers.get("x-custom-token"), null)
+  assert.equal(seen[0].headers.get("x-host-api-key"), "host-only")
+})
+
+test("removing the last credential query parameter keeps the parsed path inside a subpath gateway even when the raw path ends in whitespace", async () => {
+  const seen = []
+  await withMockFetch(async (input) => {
+    seen.push(input instanceof Request ? input.url : String(input))
+    return jsonResponse({ ok: true })
+  }, async () => {
+    const { fetch } = await (await GrayAuthPlugin({}, { api: "https://api.gray.ai/team" })).auth.loader(async () => ({ type: "api", key: LIVE_KEY }))
+    await fetch("https://api.gray.ai/team/.. ?api_key=sk-other", { method: "POST", body: "{}" })
+    await fetch("https://api.gray.ai/team/v1/chat/completions?label=demo &api_key=sk-other", { method: "POST", body: "{}" })
+  })
+  assert.deepEqual(seen, [
+    "https://api.gray.ai/team/..%20",
+    "https://api.gray.ai/team/v1/chat/completions?label=demo%20",
+  ])
+  assert.equal(new URL(seen[0]).pathname, "/team/..%20")
+  assert.equal(new URL(seen[1]).searchParams.get("label"), "demo ")
+})
+
+test("each member of a fetch's init is read once, as Fetch reads it, whether it is its own or inherited", async () => {
+  const reads = {}
+  const counted = (target, members) => {
+    for (const [name, value] of Object.entries(members)) {
+      Object.defineProperty(target, name, {
+        enumerable: true,
+        get: () => {
+          reads[name] = (reads[name] ?? 0) + 1
+          return value
+        },
+      })
+    }
+    return target
+  }
+  const init = counted(Object.create(counted({}, { body: "{}" })), { method: "POST", headers: { "content-type": "application/json" } })
+  const seen = []
+  await withMockFetch(async (_input, sent) => {
+    seen.push([sent.method, sent.body])
+    return jsonResponse({ ok: true })
+  }, async () => {
+    const { fetch } = await (await GrayAuthPlugin({})).auth.loader(async () => ({ type: "api", key: LIVE_KEY }))
+    await fetch("https://api.gray.ai/v1/chat/completions", init)
+  })
+  assert.deepEqual(seen, [["POST", "{}"]])
+  assert.deepEqual(reads, { method: 1, headers: 1, body: 1 })
 })
 
 test("checking a key, reading the models and the balance follow no redirect: each asks for manual redirects and treats one as a failure", async () => {

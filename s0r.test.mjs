@@ -505,13 +505,79 @@ test("GrayAuthPlugin registers gray_request_reveal only when local Gray is insta
     const hooksWithLocal = await GrayAuthPlugin({ magpie: {} }, { localDataDir: installedDir, s0rPort: 0 });
     assert.equal(typeof hooksWithLocal.tool?.gray_request_reveal?.execute, "function");
 
+    // Keep-data uninstall marker suppresses stale gray_request_reveal registration.
+    writeFileSync(join(installedDir, ".uninstalled"), "");
+    const hooksAfterKeepUninstall = await GrayAuthPlugin({ magpie: {} }, { localDataDir: installedDir, s0rPort: 0 });
+    assert.equal(hooksAfterKeepUninstall.tool, undefined);
+
+    // Pre-aborted reveal over an unreachable reveal.sock rejects cleanly without unhandled socket errors.
+    rmSync(join(installedDir, ".uninstalled"));
+    mkdirSync(join(installedDir, ".ipc"), { recursive: true });
+    writeFileSync(join(installedDir, ".ipc", "reveal.sock"), "");
+    const preAborted = AbortSignal.abort();
+    await assert.rejects(
+      hooksWithLocal.tool.gray_request_reveal.execute(
+        { placeholderToken: "⟦REDACTED:1234abcd|EMAIL⟧", reason: "pre-aborted" },
+        { abort: preAborted },
+      ),
+      /cancelled or timed out/i,
+    );
+
+    // Stale/refused UDS reveal.sock with an active AbortSignal must NOT crash readline and must fall back cleanly to HTTP /mcp.
+    const uiToken = "ui-fallback-tok";
+    const httpFallbackServer = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        if (req.url === "/") {
+          res.writeHead(200, { "Content-Type": "text/html" }).end(`<script>window.__GRAY_UI_TOKEN__=${JSON.stringify(uiToken)};</script>`);
+          return;
+        }
+        if (req.url === "/api/overview") {
+          res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+            proxy: { listening: true, port: 18784 },
+            genericSetup: { localProxyToken: "tok" },
+            connection: { configured: true, upstreamBaseUrl: "https://api.gray.ai" },
+          }));
+          return;
+        }
+        if (req.url === "/mcp" && req.headers.authorization === `Bearer ${uiToken}`) {
+          const rpc = JSON.parse(body);
+          res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { content: [{ type: "text", text: "revealed-over-http-fallback" }] },
+          }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+    httpFallbackServer.listen(0, "127.0.0.1");
+    await once(httpFallbackServer, "listening");
+    try {
+      const uiPort = httpFallbackServer.address().port;
+      writeFileSync(join(installedDir, "tokens.json"), JSON.stringify({ localProxyToken: "tok", uiAuthToken: uiToken }));
+      writeFileSync(join(installedDir, "config.toml"), `proxy_port = 18784\nui_port = ${uiPort}\n`);
+      const activeAc = new AbortController();
+      const revealed = await hooksWithLocal.tool.gray_request_reveal.execute(
+        { placeholderToken: "⟦REDACTED:1234abcd|EMAIL⟧", reason: "fallback on stale sock" },
+        { abort: activeAc.signal },
+      );
+      assert.equal(revealed, "revealed-over-http-fallback");
+    } finally {
+      await new Promise((resolve) => httpFallbackServer.close(resolve));
+    }
+
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test("both sign-in methods warn when forwarding Magpie placeholders to the Gray app", async (t) => {
+  const seenHeaders = [];
   const server = createServer((req, res) => {
+    seenHeaders.push(req.headers);
     req.resume();
     req.once("end", () => res.writeHead(204).end());
   });
@@ -526,6 +592,7 @@ test("both sign-in methods warn when forwarding Magpie placeholders to the Gray 
     find: async () => ({
       running: true,
       configured: true,
+      dropsMagpieHeaders: true,
       localProxyToken: "local-tok",
       proxyBaseUrl: `http://127.0.0.1:${server.address().port}`,
       upstreamBaseUrl: origin,
@@ -541,10 +608,11 @@ test("both sign-in methods warn when forwarding Magpie placeholders to the Gray 
     notices.length = 0;
     const response = await fetch(`${origin}/v1/messages`, {
       method: "POST",
-      body: JSON.stringify({ content: "secret is {{API_KEY_k3v9x2mq}}" }),
+      body: JSON.stringify({ content: "secret is {{API_KEY_k3v7x2mq}}" }),
     });
     assert.equal(response.status, 204);
     assert.equal(notices.length, 1);
     assert.match(notices[0], /magpie provider set gray unmasked=yes/);
+    assert.equal(seenHeaders[seenHeaders.length - 1]["x-magpie-redacted"], undefined);
   }
 });

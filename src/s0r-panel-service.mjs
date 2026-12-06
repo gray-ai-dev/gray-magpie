@@ -118,7 +118,7 @@ const PANEL_JS = `(() => {
       installing: (f) => (f ? "Installing (" + f + ")" : "Installing…"),
       descActive: "Select Gray S0R Small in Settings → Privacy → Local model.",
       descDeferred: "Paused while Gray on-device privacy is active.",
-      descInactive: "Download Gray S0R Small (~209 MB, or reuse Gray Local weights) and register it in Settings → Privacy.",
+      descInactive: "Download Gray S0R Small (~209 MB, or reuse Gray weights) and register it in Settings → Privacy.",
       descInstalling: "Downloading weights and verifying integrity…",
       conflictMsg: "Gray on-device privacy is already active. Remove Gray S0R from Magpie to avoid running two models.",
       install: "Install",
@@ -234,7 +234,7 @@ const PANEL_JS = `(() => {
     let btnDisabled = false;
 
     if (st === "conflict") {
-      tone = "warning"; label = t.conflict; dot = true; line = t.descActive; btnMode = "remove"; btnDisabled = installing;
+      tone = "warning"; label = t.conflict; dot = true; line = ""; btnMode = "remove"; btnDisabled = installing;
     } else if (installing) {
       tone = "info"; label = t.installing(current?.progress?.file || ""); dot = true; line = t.descInstalling; btnMode = "install"; btnDisabled = true;
     } else if (st === "active") {
@@ -248,6 +248,7 @@ const PANEL_JS = `(() => {
     badge.dataset.tone = tone;
     badgeDot.hidden = !dot;
     badgeText.textContent = label;
+    desc.hidden = !line;
     desc.textContent = line;
 
     if (btnMode) {
