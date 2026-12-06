@@ -934,7 +934,7 @@ test("API Key sign-in checks the key at Gray's API, and auth.import handles vali
     assert.deepEqual(res, { type: "success", key: "gray_key_valid_12345", accountId: "work-mac", uid: "key_01", metadata: { keyId: "key_01" } })
     assert.equal(calls[0].url, "https://api.gray.ai/v1/key")
     assert.equal(calls[0].headers.get("authorization"), "Bearer gray_key_valid_12345")
-    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.2")
+    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.3")
   })
 
   // a saved origin, from the plugin's options, is where the key is checked
@@ -1346,6 +1346,7 @@ const MAGPIE_HEADERS = {
   "x-magpie-caller-name": "Claude Code",
   "x-magpie-session": "s-1",
   "x-magpie-subagent": "a-1",
+  "x-magpie-parent-subagent": "a-0",
   "x-magpie-work-dir": "/srv/work/project",
   // one of a name the plugin does not know: the whole prefix goes, not a list of today's names
   "x-magpie-trace": "t-1",

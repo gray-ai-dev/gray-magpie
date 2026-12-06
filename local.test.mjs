@@ -640,14 +640,15 @@ test("only the redirects Fetch would follow end a request; a 304 and its ETag co
   assert.equal((await fetch(`${ORIGIN}/v1/chat/completions`, post())).status, 302)
 })
 
-test("Magpie's own headers never reach Gray through either client: a released one is sent none, one that takes them off is sent the three it reads, the session's two and the caller", async (t) => {
-  // the nine Magpie's host takes off every fetch it carries, and one more of its kind
+test("Magpie's own headers never reach Gray through either client: a released one is sent none, one that takes them off is sent the four it reads, the session's two, the subagent's parent and the caller", async (t) => {
+  // the ten Magpie's host takes off every fetch it carries, and one more of its kind
   const magpie = {
     "x-magpie-work-dir": "/srv/work/project",
     "x-magpie-work-git": "git@example.test:team/repo.git",
     "x-magpie-fallback": "1",
     "x-magpie-session": "s-1",
     "x-magpie-subagent": "a-1",
+    "x-magpie-parent-subagent": "a-0",
     "x-magpie-effort": "high",
     "x-magpie-caller-agent": "build",
     "x-magpie-caller-name": "Build",
@@ -659,7 +660,7 @@ test("Magpie's own headers never reach Gray through either client: a released on
   for (const [name, routing, toClient] of [
     ["released 0.1.0, no routing", null, []],
     ["routing off: sends them on", { enabled: false }, []],
-    ["routing on: takes them off", { enabled: true }, ["x-magpie-caller-agent", "x-magpie-session", "x-magpie-subagent"]],
+    ["routing on: takes them off", { enabled: true }, ["x-magpie-caller-agent", "x-magpie-parent-subagent", "x-magpie-session", "x-magpie-subagent"]],
   ]) {
     const upstream = await startServer(t)
     const local = await startFakeLocal(t, { routing, proxy: relayTo(upstream, { dropsMagpie: routing?.enabled === true }) })
@@ -2077,9 +2078,9 @@ const HARNESS_HEADER_NAMES = [
   "x-stainless-timeout",
 ]
 
-// Magpie's own, one of a name nobody knows among them; the client reads three
-const MAGPIE_OWN = { "x-magpie-session": "s-1", "x-magpie-subagent": "a-1", "x-magpie-caller-agent": "claude", "x-magpie-work-dir": "/srv/work/project", "x-magpie-trace": "t-1" }
-const CLIENT_READS = new Set(["x-magpie-session", "x-magpie-subagent", "x-magpie-caller-agent"])
+// Magpie's own, one of a name nobody knows among them; the client reads four
+const MAGPIE_OWN = { "x-magpie-session": "s-1", "x-magpie-subagent": "a-1", "x-magpie-parent-subagent": "a-0", "x-magpie-caller-agent": "claude", "x-magpie-work-dir": "/srv/work/project", "x-magpie-trace": "t-1" }
+const CLIENT_READS = new Set(["x-magpie-session", "x-magpie-subagent", "x-magpie-parent-subagent", "x-magpie-caller-agent"])
 // Gray's own ids for the client
 const LOCAL_ONLY = { "x-pi-agent-id": "pi-a-1", "x-pi-parent-id": "pi-a-0", "x-dsh-agent-id": "dsh-a-1", "x-dsh-parent-id": "dsh-a-0", "x-dsh-fork": "1" }
 // never the host's, wherever the request goes
