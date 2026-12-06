@@ -742,7 +742,7 @@ function formatUsage(data, { auth, cardActions } = {}) {
 //     query     every credential parameter
 //     redirect  never followed: the request ends with 502
 //   Gray, through the local client
-//     headers   every x-magpie-* but the three the client reads, which go to a client that takes
+//     headers   every x-magpie-* but the four the client reads, which go to a client that takes
 //               Magpie's headers off; every foreign credential; Gray's local-only ids but for a
 //               client that takes them off itself
 //     query     every credential parameter
@@ -754,8 +754,9 @@ function formatUsage(data, { auth, cardActions } = {}) {
 //     redirect  followed as the host asked
 //
 // - x-magpie-*: Magpie's own headers, for the plugin to read (Magpie's host takes them off every
-//   fetch it carries; Gray Local's transport is not one). The client names a session from three of
-//   them: the session's two and the agent that sent the request (MAGPIE_SESSION_HEADERS).
+//   fetch it carries; Gray Local's transport is not one). The client names a session from four of
+//   them: the session's two, the subagent's parent (Magpie 0.1.5823 on, for a nested subagent) and
+//   the agent that sent the request (MAGPIE_SESSION_HEADERS).
 // - Gray's local-only ids (LOCAL_ONLY_HEADERS): what gray dsh's DeepSeek Harness plugin and Gray's
 //   Pi package put on an agent's requests for the client. A client whose overview says whether its
 //   routing is on takes them off before it forwards (dropsLocalIds); an older one would send them
@@ -777,7 +778,7 @@ const TO_CLIENT = "client"
 const TO_MODEL = "model"
 
 const MAGPIE_PREFIX = "x-magpie-"
-const MAGPIE_SESSION_HEADERS = new Set(["x-magpie-session", "x-magpie-subagent", "x-magpie-caller-agent"])
+const MAGPIE_SESSION_HEADERS = new Set(["x-magpie-session", "x-magpie-subagent", "x-magpie-parent-subagent", "x-magpie-caller-agent"])
 const LOCAL_ONLY_HEADERS = new Set(["x-pi-agent-id", "x-pi-parent-id", "x-dsh-agent-id", "x-dsh-parent-id", "x-dsh-fork"])
 const NEVER_THE_HOSTS = new Set([
   "chatgpt-account-id",
@@ -804,7 +805,7 @@ const CREDENTIAL_PARAMS = new Set(["key", "api_key", "access_token"])
  * Takes off `h` what a request may not carry to `to` (TO_GRAY, TO_CLIENT or TO_MODEL, as the table
  * above says), and gives `url` without the query parameters it may not carry there. `key`: the
  * account's Gray key, when it has one. `keepSession`: the client takes Magpie's headers off before
- * it forwards, so the three it reads go to it. `keepLocalIds`: the client takes Gray's local-only
+ * it forwards, so the four it reads go to it. `keepLocalIds`: the client takes Gray's local-only
  * ids off before it forwards, so they go to it.
  */
 function outgoing(to, url, h, { key = "", keepSession = false, keepLocalIds = false } = {}) {
