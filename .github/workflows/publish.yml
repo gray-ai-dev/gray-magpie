@@ -1,0 +1,61 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify npm supports Trusted Publishing OIDC (>= 11.5.1)
+        run: |
+          npm_ver="$(npm --version)"
+          echo "npm version: $npm_ver"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split("-")[0].split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) {
+              console.error(`npm >= 11.5.1 required for Trusted Publishing OIDC, got ${process.argv[1]}`);
+              process.exit(1);
+            }
+          ' "$npm_ver"
+
+      - name: Verify release tag matches package.json and is on origin/main
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          pkg_ver="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          tag_ver="${TAG_NAME#v}"
+          if [ "$tag_ver" != "$pkg_ver" ]; then
+            echo "tag '$TAG_NAME' ($tag_ver) does not match package.json version '$pkg_ver'" >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor HEAD origin/main
+
+      - name: Run tests and verify pack
+        run: |
+          npm test
+          npm pack --dry-run
+
+      - name: Publish to npm via Trusted Publishing (OIDC + provenance)
+        run: npm publish --provenance --access public
