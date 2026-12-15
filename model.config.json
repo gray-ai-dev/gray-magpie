@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "identity": {
+    "displayName": "Graphite",
+    "version": "0.0",
+    "slug": "graphite",
+    "approximateSizeMb": 209
+  },
+  "layout": {
+    "dirName": "model",
+    "manifestFile": "manifest.json",
+    "configFile": "config.json",
+    "tokenizerFile": "tokenizer.json",
+    "coreml": {
+      "dir": "coreml",
+      "compiledExt": ".mlmodelc",
+      "packageExt": ".mlpackage",
+      "minDarwinMajor": 24
+    },
+    "onnx": {
+      "dir": "onnx",
+      "ext": ".onnx"
+    }
+  },
+  "defaultSource": {
+    "repo": "gray-ai/s0r-small",
+    "revision": "",
+    "endpoint": "https://huggingface.co",
+    "fallbackEndpoints": ["https://hf-mirror.com"],
+    "modelFile": "onnx/model.onnx",
+    "fallbackModelFiles": ["onnx/model.onnx", "model.onnx", "s0r-small.onnx"],
+    "tokenizerFile": "tokenizer.json",
+    "configFile": "config.json"
+  },
+  "packaging": {
+    "linuxArchiveName": "gray-model-onnx.tar.gz"
+  },
+  "pinnedReleases": []
+}

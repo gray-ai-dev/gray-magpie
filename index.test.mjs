@@ -9,13 +9,15 @@ import readline from "node:readline"
 
 import { GrayAuthPlugin, _internal } from "./index.mjs"
 import { executeRevealRequest } from "./src/reveal-client.mjs"
-import { downloadS0rModel } from "./src/s0r-model.mjs"
+import { downloadModel } from "./src/model-store.mjs"
 import * as opencodeEntry from "./opencode.mjs"
 import opencode2Adapter, { setup as setupOpencode2, wrapFetch } from "./opencode2.mjs"
 
-// No test here reaches a Gray Local running on this machine: the plugin looks for one in a folder
+// No test here reaches a Gray Client running on this machine: the plugin looks for one in a folder
 // that does not exist (local.test.mjs covers the client).
-process.env.GRAY_LOCAL_DATA_DIR = join(tmpdir(), `gray-local-absent-${process.pid}`)
+const ABSENT_DATA_DIR = join(tmpdir(), `gray-client-absent-${process.pid}`)
+process.env.GRAY_CLIENT_DATA_DIR = ABSENT_DATA_DIR
+process.env.GRAY_LOCAL_DATA_DIR = ABSENT_DATA_DIR
 // nor the plugin's record of the client's ports in the user's own state folder
 process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), "gray-magpie-state-"))
 test.after(() => rmSync(process.env.XDG_STATE_HOME, { recursive: true, force: true }))
@@ -67,13 +69,14 @@ test("packaging: opencode.mjs exports only plugin factory and opencode2.mjs expo
   assert.equal(entries.length, 1)
   assert.equal(entries[0][0], "GrayAuthPlugin")
   assert.equal(typeof entries[0][1], "function")
-  assert.equal(opencode2Adapter?.id, "@gray/magpie")
+  assert.equal(opencode2Adapter?.id, "@gray-ai/magpie")
   assert.equal(typeof opencode2Adapter?.setup, "function")
 })
 
-test("packaging: the manifest is the public @gray/magpie package, found by Magpie, with Gray's own icon embedded", () => {
+test("packaging: the manifest is the public @gray-ai/magpie package, found by Magpie, with Gray's own icon embedded", () => {
   const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
-  assert.equal(pkg.name, "@gray/magpie")
+  assert.equal(pkg.name, "@gray-ai/magpie")
+  assert.deepEqual(pkg.publishConfig, { access: "public" })
   assert.equal(pkg.private, undefined)
   assert.equal(pkg.license, "MIT")
   assert.deepEqual(pkg.engines, { node: ">=22" })
@@ -89,9 +92,13 @@ test("packaging: the manifest is the public @gray/magpie package, found by Magpi
   const prefix = "data:image/svg+xml;base64,"
   assert.ok(pkg.magpie.icon.startsWith(prefix))
   const svg = Buffer.from(pkg.magpie.icon.slice(prefix.length), "base64").toString("utf8")
-  assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/)
-  assert.match(svg, /prefers-color-scheme:dark/)
-  assert.doesNotMatch(svg, /href|url\(/)
+  const canonicalMarkPath =
+    "M40 40H46.25V140H40V40ZM58.75 40H65V140H58.75V40ZM77.5 40H83.75V140H73.3333V73.3333H77.5V40ZM96.25 40H102.5V140H92.0833V73.3333H96.25V40ZM115 40H121.25V106.667H129.583V73.3333H133.75V40H140V140H106.667V106.667H110.833V73.3333H115V40Z"
+  assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 180 180">/)
+  assert.match(svg, /<rect x="0" y="0" width="180" height="180" rx="36" fill="#F5F6F5"\/>/)
+  assert.ok(svg.includes(`fill="#000000"`) && svg.includes('fill-rule="evenodd"') && svg.includes(`d="${canonicalMarkPath}"`))
+  assert.doesNotMatch(svg, /M0 21\.0846|#1a1f1e|#f4f3ee|30\.54/i)
+  assert.doesNotMatch(svg, /href|url\(|<script/i)
   for (const textOf of [pkg.description, pkg.magpie.summary.en, pkg.magpie.summary.zh]) {
     assert.match(textOf, /gray\.ai/)
   }
@@ -99,21 +106,21 @@ test("packaging: the manifest is the public @gray/magpie package, found by Magpi
 
 // ---- Pricing & numeric conversion --------------------------------------------
 
-test("packaging: every version the plugin reports is the package's, the S0R download's user agent and the reveal client's MCP clientInfo", async (t) => {
+test("packaging: every version the plugin reports is the package's, the local model download's user agent and the reveal client's MCP clientInfo", async (t) => {
   const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
   const dir = mkdtempSync(join(tmpdir(), "gm-v-"))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
 
-  // the S0R download asks Hugging Face (here a stand-in that answers 503) as this version
+  // the local model download asks Hugging Face (here a stand-in that answers 503) as this version
   const agents = []
   const fetchImpl = async (_url, init) => {
     agents.push(init.headers["user-agent"])
     return new Response("", { status: 503 })
   }
-  await assert.rejects(downloadS0rModel({ modelDir: join(dir, "model"), fallbackEndpoints: [], env: {}, fetchImpl }))
-  assert.deepEqual(agents, [`gray-magpie/${pkg.version} (s0r-model)`])
+  await assert.rejects(downloadModel({ modelDir: join(dir, "model"), fallbackEndpoints: [], env: {}, fetchImpl }))
+  assert.deepEqual(agents, [`gray-magpie/${pkg.version} (local-model)`])
 
-  // the reveal client names this version to Gray Local's reveal socket (here a stand-in)
+  // the reveal client names this version to Gray Client's reveal socket (here a stand-in)
   const dataDir = join(dir, "local")
   mkdirSync(join(dataDir, ".ipc"), { recursive: true })
   writeFileSync(join(dataDir, "tokens.json"), JSON.stringify({ localProxyToken: "tok", uiAuthToken: "ui" }))
@@ -608,12 +615,14 @@ test("declared supported_protocols / protocols / endpoints constrain prefix rout
 test("mapModel handles optional capabilities, modalities, limits (numeric & string), and created timestamps", () => {
   const origin = "https://api.gray.ai"
 
-  // Minimal model with missing optional fields
+  // Minimal model with missing optional fields falls back to the model slug while preserving wire id
   const minimal = _internal.mapModel(
     { id: "deepseek/minimal", endpoints: [{ protocol: "open_ai_chat" }] },
     origin,
   )
-  assert.equal(minimal.name, "deepseek/minimal")
+  assert.equal(minimal.id, "deepseek/minimal")
+  assert.equal(minimal.api.id, "deepseek/minimal")
+  assert.equal(minimal.name, "minimal")
   assert.deepEqual(minimal.limit, { context: 0, output: 0 })
   assert.equal(minimal.capabilities.reasoning, false)
   assert.equal(minimal.capabilities.toolcall, false)
@@ -649,6 +658,47 @@ test("mapModel handles optional capabilities, modalities, limits (numeric & stri
   assert.deepEqual(rich.capabilities.input, { text: true, image: true, audio: true, video: true, pdf: true })
   assert.deepEqual(rich.capabilities.output, { text: true, image: true, audio: false, video: false, pdf: false })
   assert.equal(rich.release_date, "2026-01-01")
+
+  // OpenRouter-style "<Vendor>: " catalog names strip the vendor prefix; raw vendor/slug names fall back to slug;
+  // bare IDs and explicit display_name stay verbatim; wire id and api.id never change.
+  const vendorPrefixed = _internal.mapModel(
+    { id: "anthropic/claude-opus-5.5", name: "Anthropic: Claude Opus 5.5", endpoints: [{ protocol: "anthropic_messages" }] },
+    origin,
+  )
+  assert.equal(vendorPrefixed.id, "anthropic/claude-opus-5.5")
+  assert.equal(vendorPrefixed.api.id, "anthropic/claude-opus-5.5")
+  assert.equal(vendorPrefixed.name, "Claude Opus 5.5")
+
+  const dottedVendor = _internal.mapModel(
+    { id: "z-ai/glm-5.3", name: "Z.ai: GLM 5.3", endpoints: [{ protocol: "open_ai_chat" }] },
+    origin,
+  )
+  assert.equal(dottedVendor.id, "z-ai/glm-5.3")
+  assert.equal(dottedVendor.api.id, "z-ai/glm-5.3")
+  assert.equal(dottedVendor.name, "GLM 5.3")
+
+  const rawIdName = _internal.mapModel(
+    { id: "tencent/hy3", name: "tencent/hy3", endpoints: [{ protocol: "open_ai_chat" }] },
+    origin,
+  )
+  assert.equal(rawIdName.id, "tencent/hy3")
+  assert.equal(rawIdName.api.id, "tencent/hy3")
+  assert.equal(rawIdName.name, "hy3")
+
+  const bareModel = _internal.mapModel(
+    { id: "custom-model-v1", endpoints: [{ protocol: "open_ai_chat" }] },
+    origin,
+  )
+  assert.equal(bareModel.id, "custom-model-v1")
+  assert.equal(bareModel.name, "custom-model-v1")
+
+  const plainName = _internal.mapModel(
+    { id: "openai/gpt-6.3-astra:batch", name: "GPT-6.3 Astra (Batch)", endpoints: [{ protocol: "open_ai_responses" }] },
+    origin,
+  )
+  assert.equal(plainName.id, "openai/gpt-6.3-astra:batch")
+  assert.equal(plainName.api.id, "openai/gpt-6.3-astra:batch")
+  assert.equal(plainName.name, "GPT-6.3 Astra (Batch)")
 
   // Invalid / extreme limits and timestamps never throw or produce NaN
   const invalidMeta = _internal.mapModel(
@@ -934,7 +984,7 @@ test("API Key sign-in checks the key at Gray's API, and auth.import handles vali
     assert.deepEqual(res, { type: "success", key: "gray_key_valid_12345", accountId: "work-mac", uid: "key_01", metadata: { keyId: "key_01" } })
     assert.equal(calls[0].url, "https://api.gray.ai/v1/key")
     assert.equal(calls[0].headers.get("authorization"), "Bearer gray_key_valid_12345")
-    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.3")
+    assert.equal(calls[0].headers.get("user-agent"), "gray-magpie/0.1.4")
   })
 
   // a saved origin, from the plugin's options, is where the key is checked
@@ -1030,7 +1080,7 @@ test("auth.loader falls back to GRAY_API_KEY only when no credential is provided
 })
 
 test("loader().fetch normalizes protocol auth headers, rewrites Gemini /v1 <-> /v1beta (including Request inputs & subpaths), and sets no routing header of its own", async () => {
-  // the routing options and the mode an older sign-in recorded set nothing: routing is Gray Local's,
+  // the routing options and the mode an older sign-in recorded set nothing: routing is Gray Client's,
   // or the key's own defaults at Gray
   const hooks = await GrayAuthPlugin(
     { magpie: { options: () => ({ verifiable_only: true, disable_affinity: true }), cardActions: true } },
@@ -1080,7 +1130,7 @@ test("loader().fetch normalizes protocol auth headers, rewrites Gemini /v1 <-> /
     // 5. OpenAI Responses /v1/responses preserves caller-supplied routing headers
     await loaded.fetch("https://api.gray.ai/v1/responses", {
       method: "POST",
-      headers: { "x-gray-routing": '{"verifiable":false}', "x-gray-routing-params": '{"mode":"flex"}' },
+      headers: { "x-gray-routing": '{"mode":"flex","verifiable":false}' },
       body: "{}",
     })
   })
@@ -1092,7 +1142,6 @@ test("loader().fetch normalizes protocol auth headers, rewrites Gemini /v1 <-> /
   assert.equal(seen[0].headers.get("anthropic-version"), "2023-06-01")
   for (const sent of seen.slice(0, 4)) {
     assert.equal(sent.headers.get("x-gray-routing"), null)
-    assert.equal(sent.headers.get("x-gray-routing-params"), null)
   }
   assert.equal(seen[0].body, '{"model":"anthropic/claude-sonnet-5"}')
 
@@ -1110,13 +1159,12 @@ test("loader().fetch normalizes protocol auth headers, rewrites Gemini /v1 <-> /
 
   assert.equal(seen[4].url, "https://api.gray.ai/v1/responses")
   assert.equal(seen[4].headers.get("authorization"), "Bearer gray_key_live_12345678")
-  assert.equal(seen[4].headers.get("x-gray-routing"), '{"verifiable":false}')
-  assert.equal(seen[4].headers.get("x-gray-routing-params"), '{"mode":"flex"}')
+  assert.equal(seen[4].headers.get("x-gray-routing"), '{"mode":"flex","verifiable":false}')
 })
 
 // ---- auth.options, auth.usage, and auth.action ---------------------------------
 
-test("the panel has the two Gray Local switches only, and auth.usage + auth.action map balance, limits, null fields, and errors", async () => {
+test("the panel has the two Gray Client switches only, and auth.usage + auth.action map balance, limits, null fields, and errors", async () => {
   const hooks = await GrayAuthPlugin({
     magpie: { option: (_p, k) => k === "verifiable_only", cardActions: true },
   })
@@ -1175,8 +1223,8 @@ test("the panel has the two Gray Local switches only, and auth.usage + auth.acti
   assert.deepEqual(aside30d.windows[1], { name: "30d spend", aside: true, display: "$8.25" })
 
   // auth.action routes to Gray Console and handles unknown ids
-  assert.deepEqual(await hooks.auth.action(null, null, { id: "top-up" }), { url: "https://gray.ai/#/app/credits" })
-  assert.deepEqual(await hooks.auth.action(null, null, { id: "activity" }), { url: "https://gray.ai/#/app/activity" })
+  assert.deepEqual(await hooks.auth.action(null, null, { id: "top-up" }), { url: "https://gray.ai/app/credits" })
+  assert.deepEqual(await hooks.auth.action(null, null, { id: "activity" }), { url: "https://gray.ai/app/activity" })
   assert.deepEqual(await hooks.auth.action(null, null, { id: "unknown" }), { message: "Unknown Gray action." })
 
   // 401 -> signIn: "expired"; 503 -> signIn: "kept"; missing key -> signIn: "expired"
@@ -1834,4 +1882,87 @@ test("OpenCode 2's adapter hands the loader the very auth it read for the accoun
   assert.deepEqual(loaderSaw, [`key-${before + 1}`])
   assert.deepEqual(sentWith, [`Bearer key-${before + 1}`])
   teardown()
+})
+
+test("Magpie heartbeat pushes plugin install, sign-in, sign-out, clean request, and double-masking transitions without spamming duplicates", async () => {
+  const pushed = []
+  const hooks = await GrayAuthPlugin(
+    { magpie: { options: () => ({}) } },
+    {
+      modelPort: 0,
+      heartbeatIntervalMs: 0,
+      heartbeatPush: async (payload) => {
+        pushed.push(payload)
+        return true
+      },
+    },
+  )
+  await new Promise((r) => setImmediate(r))
+  assert.equal(pushed.length, 1)
+  assert.equal(pushed[0].signedIn, false)
+  assert.equal(typeof pushed[0].pluginVersion, "string")
+
+  // Local Client sign-in via loader pushes once; repeated identical loader calls do NOT spam.
+  await hooks.auth.loader(async () => ({ type: "api", key: _internal.LOCAL_SENTINEL_KEY, metadata: { mode: "local" } }))
+  await hooks.auth.loader(async () => ({ type: "api", key: _internal.LOCAL_SENTINEL_KEY, metadata: { mode: "local" } }))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(pushed.length, 2)
+  assert.equal(pushed[1].signedIn, true)
+  assert.equal(pushed[1].authMode, "local")
+
+  // Coexisting API Key slot does not ping-pong authMode away from "local", and signing out the API slot
+  // does not clobber the active Local Client slot.
+  await hooks.auth.loader(async () => ({ type: "api", key: LIVE_KEY, metadata: { keyId: "k1" } }))
+  await hooks.auth.loader(async () => ({ type: "api", key: "", metadata: { keyId: "k1" } }))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(pushed.length, 2)
+
+  // createMagpieHeartbeat coalesces concurrent updates, keeps doubleMaskingDetected sticky,
+  // and only clears it on full sign-out.
+  const unitPushes = []
+  let releaseFirst
+  const hb = _internal.createMagpieHeartbeat({
+    enabled: true,
+    intervalMs: 0,
+    push: async (payload) => {
+      unitPushes.push(payload)
+      if (unitPushes.length === 1) await new Promise((resolve) => { releaseFirst = resolve })
+      return true
+    },
+  })
+  hb.start()
+  hb.start() // idempotent
+  await Promise.resolve()
+  hb.report({ slot: "local", signedIn: true, authMode: "local" })
+  hb.report({ unmaskedVerified: true })
+  releaseFirst()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(unitPushes.length, 2)
+  assert.equal(unitPushes[1].signedIn, true)
+  assert.equal(unitPushes[1].authMode, "local")
+  assert.equal(unitPushes[1].unmaskedVerified, true)
+  assert.equal(unitPushes[1].doubleMaskingDetected, false)
+
+  // Duplicate clean report does not emit another push; double masking flips state immediately
+  // and stays sticky across subsequent secret-free requests.
+  hb.report({ unmaskedVerified: true })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(unitPushes.length, 2)
+  hb.report({ doubleMaskingDetected: true })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(unitPushes.length, 3)
+  assert.equal(unitPushes[2].doubleMaskingDetected, true)
+  assert.equal(unitPushes[2].unmaskedVerified, false)
+  hb.report({ unmaskedVerified: true })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(unitPushes.length, 3, "clean request must not clear sticky doubleMaskingDetected")
+
+  // Full sign-out resets signedIn and clears sticky doubleMaskingDetected.
+  hb.report({ slot: "local", signedIn: false })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(unitPushes.length, 4)
+  assert.equal(unitPushes[3].signedIn, false)
+  assert.equal(unitPushes[3].doubleMaskingDetected, undefined)
+  hb.stop()
 })

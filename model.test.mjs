@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,25 +10,47 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { GrayAuthPlugin, _internal } from "./index.mjs";
+import { uiListenerProof } from "./local.mjs";
 import {
-  DEFAULT_S0R_HF_REPO,
-  downloadS0rModel,
-  findInstalledS0r,
-} from "./src/s0r-model.mjs";
-import { handleS0rPanelRequest } from "./src/s0r-panel-service.mjs";
+  DEFAULT_MODEL_HF_ENDPOINT,
+  DEFAULT_MODEL_HF_FALLBACK_ENDPOINTS,
+  DEFAULT_MODEL_HF_REPO,
+  FALLBACK_MODEL_FILES,
+  LOCAL_CONFIG_FILE,
+  LOCAL_TOKENIZER_FILE,
+  MANIFEST_FILE,
+  MODEL_APPROX_SIZE_MB,
+  MODEL_CONFIG,
+  MODEL_DIR_NAME,
+  MODEL_DISPLAY_NAME,
+  MODEL_FULL_LABEL,
+  MODEL_LABEL,
+  MODEL_ONNX_REL_PATH,
+  MODEL_SLUG,
+  MODEL_VERSION,
+  formatModelLabel,
+} from "./src/model-config.mjs";
+import { DEFAULT_MODEL_PANEL_PORT, handleModelPanelRequest } from "./src/model-panel-service.mjs";
 import {
-  S0R_MODEL_ID,
-  createS0rCoordinator,
-  hasRegisteredS0rModel,
-} from "./src/s0r-privacy.mjs";
+  MODEL_ENTRY_ID,
+  createModelCoordinator,
+  hasRegisteredLocalModel,
+} from "./src/model-privacy.mjs";
 import {
   MAGPIE_FLOOR,
   SECRET_CUT,
   calibrateSecretScore,
-  createS0rScanner,
+  createModelScanner,
   findOrtPath,
-  mapS0rLabelToMagpie,
-} from "./src/s0r-scanner.mjs";
+  mapModelLabelToMagpie,
+  resolveWeightsFiles,
+} from "./src/model-scanner.mjs";
+import {
+  defaultGrayLocalModelDir,
+  defaultPluginModelDir,
+  downloadModel,
+  findInstalledModel,
+} from "./src/model-store.mjs";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 
@@ -99,11 +121,16 @@ function buildMiniConfig() {
   };
 }
 
-function writeMiniModelDir(dir) {
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "s0r-small.onnx"), Buffer.from("fake-onnx"));
-  writeFileSync(join(dir, "tokenizer.json"), JSON.stringify(buildMiniTokenizer()));
-  writeFileSync(join(dir, "config.json"), JSON.stringify(buildMiniConfig()));
+function writeMiniModelDir(dir, { modelRelPath = MODEL_ONNX_REL_PATH, manifest = null } = {}) {
+  const fullModelPath = join(dir, modelRelPath);
+  mkdirSync(dirname(fullModelPath), { recursive: true });
+  writeFileSync(fullModelPath, Buffer.from("fake-onnx"));
+  writeFileSync(join(dir, LOCAL_TOKENIZER_FILE), JSON.stringify(buildMiniTokenizer()));
+  writeFileSync(join(dir, LOCAL_CONFIG_FILE), JSON.stringify(buildMiniConfig()));
+  if (manifest) {
+    writeFileSync(join(dir, MANIFEST_FILE), JSON.stringify(manifest, null, 2));
+  }
+  return fullModelPath;
 }
 
 function encodePfRequest(texts) {
@@ -120,49 +147,92 @@ function encodePfRequest(texts) {
   return Buffer.concat(parts);
 }
 
-test("package.json declares magpie.privacyModels and settings panel while staying zero-dependency", () => {
+test("model.config.json matches gray-client required schema and drives model-config exports", () => {
+  const raw = JSON.parse(readFileSync(join(ROOT, "model.config.json"), "utf8"));
+  for (const key of ["schemaVersion", "identity", "layout", "defaultSource", "packaging", "pinnedReleases"]) {
+    assert.ok(Object.hasOwn(raw, key), `model.config.json must define '${key}'`);
+  }
+  assert.equal(raw.schemaVersion, 1);
+  assert.equal(typeof raw.identity.displayName, "string");
+  assert.equal(typeof raw.identity.version, "string");
+  assert.equal(typeof raw.identity.slug, "string");
+  assert.equal(typeof raw.identity.approximateSizeMb, "number");
+  assert.equal(typeof raw.layout.dirName, "string");
+  assert.equal(typeof raw.layout.manifestFile, "string");
+  assert.equal(typeof raw.layout.configFile, "string");
+  assert.equal(typeof raw.layout.tokenizerFile, "string");
+  assert.equal(typeof raw.layout.coreml?.dir, "string");
+  assert.equal(typeof raw.layout.onnx?.dir, "string");
+  assert.equal(typeof raw.layout.onnx?.ext, "string");
+  assert.equal(typeof raw.defaultSource.repo, "string");
+  assert.equal(typeof raw.defaultSource.endpoint, "string");
+  assert.ok(Array.isArray(raw.defaultSource.fallbackEndpoints));
+  assert.ok(Array.isArray(raw.defaultSource.fallbackModelFiles));
+  assert.equal(typeof raw.packaging.linuxArchiveName, "string");
+  assert.ok(Array.isArray(raw.pinnedReleases));
+
+  assert.equal(MODEL_CONFIG.schemaVersion, 1);
+  assert.equal(MODEL_DISPLAY_NAME, raw.identity.displayName);
+  assert.equal(MODEL_VERSION, raw.identity.version);
+  assert.equal(MODEL_SLUG, raw.identity.slug);
+  assert.equal(MODEL_APPROX_SIZE_MB, raw.identity.approximateSizeMb);
+  assert.equal(MODEL_DIR_NAME, raw.layout.dirName);
+  assert.equal(MODEL_ONNX_REL_PATH, `${raw.layout.onnx.dir}/${raw.identity.slug}${raw.layout.onnx.ext}`);
+  assert.equal(DEFAULT_MODEL_HF_REPO, raw.defaultSource.repo);
+  assert.equal(DEFAULT_MODEL_HF_ENDPOINT, raw.defaultSource.endpoint);
+  assert.deepEqual(DEFAULT_MODEL_HF_FALLBACK_ENDPOINTS, raw.defaultSource.fallbackEndpoints);
+  assert.deepEqual(FALLBACK_MODEL_FILES, raw.defaultSource.fallbackModelFiles);
+  assert.equal(MODEL_LABEL, `Gray ${MODEL_DISPLAY_NAME}`);
+  assert.equal(MODEL_FULL_LABEL, `Gray ${MODEL_DISPLAY_NAME} ${MODEL_VERSION}`);
+});
+
+test("package.json declares magpie.privacyModels, neutral settings panel, model.config.json, and stays zero-dependency", () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
   assert.equal(pkg.dependencies, undefined);
   assert.deepEqual(pkg.magpie?.privacyModels, {
     command: "node",
-    args: ["src/s0r-serve.mjs"],
+    args: ["src/model-serve.mjs"],
   });
   assert.ok(Array.isArray(pkg.magpie?.panels));
-  assert.ok(pkg.magpie.panels.some((p) => p.slot === "settings" && p.file === "panel/index.html"));
+  const settingsPanel = pkg.magpie.panels.find((p) => p.slot === "settings" && p.file === "panel/index.html");
+  assert.ok(settingsPanel);
+  assert.equal(settingsPanel.title, "Gray Privacy Model");
+  assert.equal(settingsPanel.titles?.zh, "Gray 隐私模型");
+  assert.ok(pkg.files.includes("model.config.json"));
   assert.ok(pkg.files.includes("src/"));
   assert.ok(pkg.files.includes("panel/"));
 });
 
-test("calibrateSecretScore, mapS0rLabelToMagpie, and findOrtPath integrity", () => {
+test("calibrateSecretScore, mapModelLabelToMagpie, and findOrtPath integrity", () => {
   assert.equal(calibrateSecretScore(0), 0);
   assert.equal(calibrateSecretScore(SECRET_CUT - 0.001), 0);
   assert.equal(calibrateSecretScore(SECRET_CUT), MAGPIE_FLOOR);
   assert.ok(calibrateSecretScore(0.5) > MAGPIE_FLOOR && calibrateSecretScore(0.5) < 1);
   assert.equal(calibrateSecretScore(1), 1);
 
-  assert.equal(mapS0rLabelToMagpie("O"), null);
-  assert.equal(mapS0rLabelToMagpie("B-credential.api_key"), "secret");
-  assert.equal(mapS0rLabelToMagpie("I-developer.login_credentials"), "secret");
-  assert.equal(mapS0rLabelToMagpie("B-identity.person_name"), "private_person");
-  assert.equal(mapS0rLabelToMagpie("B-contact.email"), "private_email");
-  assert.equal(mapS0rLabelToMagpie("B-financial.credit_card"), "account_number");
-  assert.equal(mapS0rLabelToMagpie("B-unknown.label"), null);
+  assert.equal(mapModelLabelToMagpie("O"), null);
+  assert.equal(mapModelLabelToMagpie("B-credential.api_key"), "secret");
+  assert.equal(mapModelLabelToMagpie("I-developer.login_credentials"), "secret");
+  assert.equal(mapModelLabelToMagpie("B-identity.person_name"), "private_person");
+  assert.equal(mapModelLabelToMagpie("B-contact.email"), "private_email");
+  assert.equal(mapModelLabelToMagpie("B-financial.credit_card"), "account_number");
+  assert.equal(mapModelLabelToMagpie("B-unknown.label"), null);
 
-  const dir = mkdtempSync(join(tmpdir(), "gray-s0r-ort-"));
+  const dir = mkdtempSync(join(tmpdir(), "gray-model-ort-"));
   try {
-    const fakeOrt = join(dir, "s0r-runtime", "node_modules", "onnxruntime-node");
-    mkdirSync(fakeOrt, { recursive: true });
-    writeFileSync(join(fakeOrt, "package.json"), JSON.stringify({ name: "onnxruntime-node" }));
-    assert.equal(findOrtPath({ cacheDir: dir, env: {}, home: dir }), fakeOrt);
+    const modernOrt = join(dir, "model-runtime", "node_modules", "onnxruntime-node");
+    mkdirSync(modernOrt, { recursive: true });
+    writeFileSync(join(modernOrt, "package.json"), JSON.stringify({ name: "onnxruntime-node" }));
+    assert.equal(findOrtPath({ cacheDir: dir, env: {}, home: dir }), modernOrt);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("createS0rScanner produces exact UTF-8 byte offsets and keeps higher-confidence overlapping label", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "gray-s0r-scan-"));
+test("createModelScanner produces exact UTF-8 byte offsets and keeps higher-confidence overlapping label", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gray-model-scan-"));
   try {
-    writeMiniModelDir(dir);
+    const modelPath = writeMiniModelDir(dir);
     const tok = buildMiniTokenizer();
     const idOf = (ch) => tok.model.vocab[ch];
     const secretIds = new Set([idOf("S"), idOf("e"), idOf("c"), idOf("1")]);
@@ -204,11 +274,11 @@ test("createS0rScanner produces exact UTF-8 byte offsets and keeps higher-confid
       },
     };
 
-    const { scan } = await createS0rScanner({
+    const { scan } = await createModelScanner({
       ort: fakeOrt,
-      modelPath: join(dir, "s0r-small.onnx"),
-      tokenizerPath: join(dir, "tokenizer.json"),
-      configPath: join(dir, "config.json"),
+      modelPath,
+      tokenizerPath: join(dir, LOCAL_TOKENIZER_FILE),
+      configPath: join(dir, LOCAL_CONFIG_FILE),
     });
 
     const text = "你好 Sec1 和 Ali!";
@@ -231,8 +301,8 @@ test("createS0rScanner produces exact UTF-8 byte offsets and keeps higher-confid
   }
 });
 
-test("s0r-serve.mjs speaks Magpie pf-serve binary protocol across chunked stdin", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "gray-s0r-serve-"));
+test("model-serve.mjs speaks Magpie pf-serve binary protocol across chunked stdin", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gray-model-serve-"));
   try {
     const modelDir = join(dir, "weights");
     writeMiniModelDir(modelDir);
@@ -269,8 +339,8 @@ test("s0r-serve.mjs speaks Magpie pf-serve binary protocol across chunked stdin"
       `,
     );
 
-    const child = spawn(process.execPath, [join(ROOT, "src", "s0r-serve.mjs"), modelDir], {
-      env: { ...process.env, GRAY_S0R_ORT_PATH: ortDir },
+    const child = spawn(process.execPath, [join(ROOT, "src", "model-serve.mjs"), modelDir], {
+      env: { ...process.env, GRAY_MODEL_ORT_PATH: ortDir },
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -291,7 +361,7 @@ test("s0r-serve.mjs speaks Magpie pf-serve binary protocol across chunked stdin"
     const waitFor = async (predicate, timeoutMs = 5000) => {
       const deadline = Date.now() + timeoutMs;
       while (!predicate()) {
-        if (Date.now() > deadline) throw new Error(`Timed out waiting for s0r-serve (stderr=${stderr})`);
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for model-serve (stderr=${stderr})`);
         await new Promise((r) => {
           const t = setTimeout(r, 50);
           waiters.push(() => {
@@ -318,7 +388,7 @@ test("s0r-serve.mjs speaks Magpie pf-serve binary protocol across chunked stdin"
     child.stdin.end();
 
     const exitCode = await new Promise((resolve) => child.once("exit", resolve));
-    assert.equal(exitCode, 0, `s0r-serve exited ${exitCode}: ${stderr}`);
+    assert.equal(exitCode, 0, `model-serve exited ${exitCode}: ${stderr}`);
 
     let off = 0;
     const status = stdout.readUInt32LE(off);
@@ -351,10 +421,10 @@ test("s0r-serve.mjs speaks Magpie pf-serve binary protocol across chunked stdin"
   }
 });
 
-test("downloadS0rModel enforces HTTPS, 40-hex commit SHA, all-3-file digests, and official-only HF_TOKEN", async () => {
-  await assert.rejects(() => downloadS0rModel({ endpoint: "http://evil.example", fallbackEndpoints: [] }), /HTTPS/);
+test("downloadModel enforces HTTPS, 40-hex commit SHA, all-3-file digests, official-only HF_TOKEN, and stages into onnx/<slug>.onnx", async () => {
+  await assert.rejects(() => downloadModel({ endpoint: "http://evil.example", fallbackEndpoints: [] }), /HTTPS/);
 
-  const dir = mkdtempSync(join(tmpdir(), "gray-s0r-dl-"));
+  const dir = mkdtempSync(join(tmpdir(), "gray-model-dl-"));
   try {
     const modelBytes = Buffer.from("fake-single-file-onnx-weights");
     const tokBytes = Buffer.from(JSON.stringify(buildMiniTokenizer()));
@@ -365,10 +435,10 @@ test("downloadS0rModel enforces HTTPS, 40-hex commit SHA, all-3-file digests, an
     const mockFetch = async (url, init = {}) => {
       seenAuth.push({ url, auth: init.headers?.authorization || null });
       if (url.startsWith("https://huggingface.co/")) throw new Error("simulated primary outage");
-      if (url === `https://hf-mirror.com/api/models/${DEFAULT_S0R_HF_REPO}/revision/main?blobs=true`) {
+      if (url === `https://hf-mirror.com/api/models/${DEFAULT_MODEL_HF_REPO}/revision/main?blobs=true`) {
         return new Response(
           JSON.stringify({
-            id: DEFAULT_S0R_HF_REPO,
+            id: DEFAULT_MODEL_HF_REPO,
             sha: commitSha,
             siblings: [
               { rfilename: "onnx/model.onnx", size: modelBytes.length, lfs: { sha256: sha256(modelBytes), size: modelBytes.length } },
@@ -391,29 +461,38 @@ test("downloadS0rModel enforces HTTPS, 40-hex commit SHA, all-3-file digests, an
       return new Response("not found", { status: 404 });
     };
 
-    const modelDir = join(dir, "s0r");
-    const res = await downloadS0rModel({
+    const modelDir = defaultPluginModelDir(dir);
+    assert.equal(modelDir, join(dir, MODEL_DIR_NAME));
+    const res = await downloadModel({
       modelDir,
       fetchImpl: mockFetch,
       env: { HF_TOKEN: "hf_secret_token" },
     });
     assert.equal(res.endpointUsed, "https://hf-mirror.com");
     assert.equal(res.commitSha, commitSha);
+    assert.ok(existsSync(join(res.weightsDir, MODEL_ONNX_REL_PATH)));
+    assert.equal(res.manifest.displayName, MODEL_DISPLAY_NAME);
+    assert.equal(res.manifest.slug, MODEL_SLUG);
+    assert.equal(res.manifest.version, MODEL_VERSION);
+    assert.equal(res.manifest.artifactPath, MODEL_ONNX_REL_PATH);
     assert.ok(seenAuth.some((r) => r.url.startsWith("https://huggingface.co/") && r.auth === "Bearer hf_secret_token"));
     assert.ok(seenAuth.filter((r) => r.url.startsWith("https://hf-mirror.com/")).every((r) => r.auth === null));
 
-    const found = findInstalledS0r({ grayLocalDataDir: join(dir, "absent"), pluginModelDir: modelDir });
+    const found = findInstalledModel({ grayLocalDataDir: join(dir, "absent"), cacheDir: dir });
     assert.equal(found.installed, true);
     assert.equal(found.source, "plugin");
     assert.equal(found.revision, commitSha);
+    assert.equal(found.modelPath, join(res.weightsDir, MODEL_ONNX_REL_PATH));
+    assert.equal(found.displayName, MODEL_DISPLAY_NAME);
+    assert.equal(found.version, MODEL_VERSION);
 
     const badShaFetch = async () =>
       new Response(
-        JSON.stringify({ id: DEFAULT_S0R_HF_REPO, sha: "../../etc/passwd", siblings: [] }),
+        JSON.stringify({ id: DEFAULT_MODEL_HF_REPO, sha: "../../etc/passwd", siblings: [] }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     await assert.rejects(
-      () => downloadS0rModel({ modelDir: join(dir, "bad-sha"), fallbackEndpoints: [], fetchImpl: badShaFetch, env: {} }),
+      () => downloadModel({ modelDir: join(dir, "bad-sha"), fallbackEndpoints: [], fetchImpl: badShaFetch, env: {} }),
       /Invalid commit SHA/,
     );
   } finally {
@@ -421,99 +500,207 @@ test("downloadS0rModel enforces HTTPS, 40-hex commit SHA, all-3-file digests, an
   }
 });
 
-test("findInstalledS0r prefers existing ~/.gray-local/models/s0r to avoid duplicate downloads", () => {
-  const dir = mkdtempSync(join(tmpdir(), "gray-s0r-reuse-"));
+test("findInstalledModel prefers ~/.gray-client/model (onnx/<slug>.onnx + manifest.json) over plugin cache", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gray-model-reuse-"));
   try {
-    const grayLocalDir = join(dir, "gray-local");
-    writeMiniModelDir(join(grayLocalDir, "models", "s0r"));
-    const found = findInstalledS0r({ grayLocalDataDir: grayLocalDir, pluginModelDir: join(dir, "plugin-s0r") });
-    assert.equal(found.installed, true);
-    assert.equal(found.source, "gray-local");
-    assert.equal(found.weightsDir, join(grayLocalDir, "models", "s0r"));
+    const cacheDir = join(dir, "cache");
+    const grayClientDir = join(dir, "gray-client");
+    assert.equal(defaultGrayLocalModelDir(grayClientDir), join(grayClientDir, MODEL_DIR_NAME));
+
+    // 1. Plugin cache (<cache>/model/current/onnx/<slug>.onnx) is used when Gray app weights are absent.
+    const pluginDir = join(cacheDir, MODEL_DIR_NAME, "current");
+    writeMiniModelDir(pluginDir, { modelRelPath: MODEL_ONNX_REL_PATH });
+    const fromPlugin = findInstalledModel({ grayLocalDataDir: grayClientDir, cacheDir });
+    assert.equal(fromPlugin.installed, true);
+    assert.equal(fromPlugin.source, "plugin");
+    assert.equal(fromPlugin.weightsDir, pluginDir);
+
+    // 2. Gray app dir (~/.gray-client/model with active.json -> releases/<id>/onnx/<slug>.onnx + manifest.json) wins over plugin cache.
+    const modernRoot = join(grayClientDir, MODEL_DIR_NAME);
+    const releaseDir = join(modernRoot, "releases", "rel-051");
+    const modernOnnx = writeMiniModelDir(releaseDir, {
+      modelRelPath: MODEL_ONNX_REL_PATH,
+      manifest: {
+        schemaVersion: 1,
+        displayName: MODEL_DISPLAY_NAME,
+        slug: MODEL_SLUG,
+        version: "0.5.1",
+        repo: "gray-ai/graphite",
+        commitSha: "b".repeat(40),
+        artifactPath: MODEL_ONNX_REL_PATH,
+        files: [],
+      },
+    });
+    writeFileSync(join(modernRoot, "active.json"), JSON.stringify({ schemaVersion: 1, release: "rel-051" }));
+
+    const fromModernGray = findInstalledModel({ grayLocalDataDir: grayClientDir, cacheDir });
+    assert.equal(fromModernGray.installed, true);
+    assert.equal(fromModernGray.source, "gray-client");
+    assert.equal(fromModernGray.weightsDir, releaseDir);
+    assert.equal(fromModernGray.rootDir, modernRoot);
+    assert.equal(fromModernGray.modelPath, modernOnnx);
+    assert.equal(fromModernGray.version, "0.5.1");
+    assert.equal(fromModernGray.revision, "b".repeat(40));
+    assert.equal(
+      formatModelLabel({ displayName: fromModernGray.displayName, version: fromModernGray.version, source: fromModernGray.source }),
+      `Gray ${MODEL_DISPLAY_NAME} 0.5.1`,
+    );
+
+    // 3. resolveWeightsFiles also honors custom manifest.artifactPath and arbitrary onnx/*.onnx filenames.
+    const customDir = join(dir, "custom-artifact");
+    const customOnnx = writeMiniModelDir(customDir, {
+      modelRelPath: "onnx/custom-v2.onnx",
+      manifest: { schemaVersion: 1, artifactPath: "onnx/custom-v2.onnx" },
+    });
+    assert.equal(resolveWeightsFiles(customDir).modelPath, customOnnx);
+
+    const globDir = join(dir, "any-onnx");
+    const globOnnx = writeMiniModelDir(globDir, { modelRelPath: "onnx/other.onnx" });
+    assert.equal(resolveWeightsFiles(globDir).modelPath, globOnnx);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("S0R coordinator and Settings panel service enforce conflict guard and CSRF/Origin security", async () => {
+test("model coordinator, Settings panel service, and modelPort option", async () => {
+  assert.equal(_internal.resolveModelPanelPort({}), DEFAULT_MODEL_PANEL_PORT);
+  assert.equal(_internal.resolveModelPanelPort({ modelPort: 0 }), 0);
+  assert.equal(_internal.resolveModelPanelPort({ modelPort: 5402 }), 5402);
+
+  assert.equal(MODEL_ENTRY_ID, "gray-model");
+  assert.equal(hasRegisteredLocalModel({ models: [{ id: MODEL_ENTRY_ID, name: MODEL_FULL_LABEL, path: "/tmp/model" }] }), true);
+  assert.equal(hasRegisteredLocalModel({ models: [{ id: "other-model", name: "Other", path: "/tmp/other" }] }), false);
+
   let localState = { running: true, privacyEnabled: true };
   let downloaded = 0;
   let installedOnDisk = false;
 
-  const coordinator = createS0rCoordinator({
-    rawOptions: { models: [{ id: S0R_MODEL_ID, name: "Gray S0R Small", path: "/tmp/s0r" }] },
+  const coordinator = createModelCoordinator({
+    rawOptions: { models: [{ id: MODEL_ENTRY_ID, name: MODEL_LABEL, path: "/tmp/model" }] },
     discoverLocal: async () => localState,
     findInstalled: () =>
       installedOnDisk
-        ? { installed: true, source: "plugin", weightsDir: "/tmp/s0r/current", revision: "a".repeat(40), repo: DEFAULT_S0R_HF_REPO }
-        : { installed: false, source: null, weightsDir: null, revision: null, repo: DEFAULT_S0R_HF_REPO },
+        ? {
+            installed: true,
+            source: "plugin",
+            weightsDir: "/tmp/model/current",
+            rootDir: "/tmp/model",
+            revision: "a".repeat(40),
+            repo: DEFAULT_MODEL_HF_REPO,
+            displayName: MODEL_DISPLAY_NAME,
+            version: MODEL_VERSION,
+          }
+        : {
+            installed: false,
+            source: null,
+            weightsDir: null,
+            rootDir: "/tmp/model",
+            revision: null,
+            repo: DEFAULT_MODEL_HF_REPO,
+            displayName: null,
+            version: null,
+          },
     downloadModel: async () => {
       downloaded++;
       installedOnDisk = true;
-      return { weightsDir: "/tmp/s0r/current", commitSha: "a".repeat(40), repo: DEFAULT_S0R_HF_REPO };
+      return {
+        weightsDir: "/tmp/model/current",
+        commitSha: "a".repeat(40),
+        repo: DEFAULT_MODEL_HF_REPO,
+        manifest: { displayName: MODEL_DISPLAY_NAME, version: MODEL_VERSION },
+      };
     },
     ensureRuntime: async () => ({ ok: true, path: "/tmp/ort", installedNow: false }),
   });
 
   // Security: bad Host, bad Origin, missing token all rejected with 403.
-  const badHost = await handleS0rPanelRequest(coordinator, { method: "GET", url: "/api/s0r", headers: { host: "evil.example:5328", "x-gray-panel": "tok" } }, { token: "tok", port: 5328 });
+  const badHost = await handleModelPanelRequest(coordinator, { method: "GET", url: "/api/model", headers: { host: "evil.example:5328", "x-gray-panel": "tok" } }, { token: "tok", port: 5328 });
   assert.equal(badHost.status, 403);
-  const badOrigin = await handleS0rPanelRequest(coordinator, { method: "GET", url: "/api/s0r", headers: { host: "127.0.0.1:5328", origin: "https://evil.example", "x-gray-panel": "tok" } }, { token: "tok", port: 5328 });
+  const badOrigin = await handleModelPanelRequest(coordinator, { method: "GET", url: "/api/model", headers: { host: "127.0.0.1:5328", origin: "https://evil.example", "x-gray-panel": "tok" } }, { token: "tok", port: 5328 });
   assert.equal(badOrigin.status, 403);
-  const noToken = await handleS0rPanelRequest(coordinator, { method: "GET", url: "/api/s0r", headers: { host: "127.0.0.1:5328", origin: "null" } }, { token: "tok", port: 5328 });
+  const noToken = await handleModelPanelRequest(coordinator, { method: "GET", url: "/api/model", headers: { host: "127.0.0.1:5328", origin: "null" } }, { token: "tok", port: 5328 });
   assert.equal(noToken.status, 403);
 
-  // HTML root carries CSP + token and NEVER sets Access-Control-Allow-Origin.
-  const rootRes = await handleS0rPanelRequest(coordinator, { method: "GET", url: "/", headers: { host: "127.0.0.1:5328" } }, { token: "tok123", port: 5328 });
+  // HTML root carries CSP + token + config-injected label and NEVER sets Access-Control-Allow-Origin.
+  const rootRes = await handleModelPanelRequest(coordinator, { method: "GET", url: "/", headers: { host: "127.0.0.1:5328" } }, { token: "tok123", port: 5328 });
   assert.equal(rootRes.status, 200);
   assert.equal(rootRes.headers["access-control-allow-origin"], undefined);
   assert.ok(rootRes.body.includes('content="tok123"'));
+  assert.ok(rootRes.body.includes(MODEL_LABEL));
   assert.match(rootRes.headers["content-security-policy"], /default-src 'none'/);
 
-  // Active Gray Local -> state is "conflict", install returns 409 without downloading.
-  const stRes = await handleS0rPanelRequest(coordinator, { method: "GET", url: "/api/s0r", headers: { host: "127.0.0.1:5328", origin: "null", "x-gray-panel": "tok" } }, { token: "tok", port: 5328 });
-  assert.equal(stRes.status, 200);
-  assert.deepEqual(JSON.parse(stRes.body), { s0rPrivacy: { state: "conflict" } });
+  // Served app.js injects config metadata and neutral entry ID.
+  const jsRes = await handleModelPanelRequest(coordinator, { method: "GET", url: "/app.js", headers: { host: "127.0.0.1:5328" } }, { token: "tok123", port: 5328 });
+  assert.equal(jsRes.status, 200);
+  assert.ok(jsRes.body.includes(JSON.stringify(MODEL_ENTRY_ID)));
+  assert.ok(jsRes.body.includes(String(MODEL_APPROX_SIZE_MB)));
 
-  const conflictRes = await handleS0rPanelRequest(coordinator, { method: "POST", url: "/api/s0r/install", headers: { host: "127.0.0.1:5328", origin: "null", "x-gray-panel": "tok" }, body: "{}" }, { token: "tok", port: 5328 });
+  // Active Gray Client -> state is "conflict", install returns 409 without downloading.
+  const stRes = await handleModelPanelRequest(coordinator, { method: "GET", url: "/api/model", headers: { host: "127.0.0.1:5328", origin: "null", "x-gray-panel": "tok" } }, { token: "tok", port: 5328 });
+  assert.equal(stRes.status, 200);
+  assert.deepEqual(JSON.parse(stRes.body), { modelPrivacy: { state: "conflict" } });
+
+  const conflictRes = await handleModelPanelRequest(coordinator, { method: "POST", url: "/api/model/install", headers: { host: "127.0.0.1:5328", origin: "null", "x-gray-panel": "tok" }, body: "{}" }, { token: "tok", port: 5328 });
   assert.equal(conflictRes.status, 409);
   assert.equal(downloaded, 0);
 
-  // Paused Gray Local -> install succeeds and returns modelEntry for Magpie options.set.
+  // Paused Gray Client -> install succeeds and returns neutral gray-model entry with stable rootDir path.
   localState = { running: true, privacyEnabled: false };
-  const okRes = await handleS0rPanelRequest(coordinator, { method: "POST", url: "/api/s0r/install", headers: { host: "127.0.0.1:5328", origin: "null", "x-gray-panel": "tok" }, body: "{}" }, { token: "tok", port: 5328 });
+  const okRes = await handleModelPanelRequest(coordinator, { method: "POST", url: "/api/model/install", headers: { host: "127.0.0.1:5328", origin: "null", "x-gray-panel": "tok" }, body: "{}" }, { token: "tok", port: 5328 });
   assert.equal(okRes.status, 200);
   assert.equal(downloaded, 1);
   const parsed = JSON.parse(okRes.body);
   assert.equal(parsed.ok, true);
-  assert.equal(parsed.modelEntry.id, S0R_MODEL_ID);
-  assert.equal(parsed.modelEntry.path, "/tmp/s0r/current");
+  assert.equal(parsed.modelEntry.id, MODEL_ENTRY_ID);
+  assert.equal(parsed.modelEntry.name, MODEL_FULL_LABEL);
+  assert.equal(parsed.modelEntry.path, "/tmp/model");
   assert.equal(parsed.modelEntry.minScore, MAGPIE_FLOOR);
-  assert.equal(hasRegisteredS0rModel({ models: [parsed.modelEntry] }), true);
+  assert.equal(hasRegisteredLocalModel({ models: [parsed.modelEntry] }), true);
 });
 
 test("GrayAuthPlugin registers gray_request_reveal only when local Gray is installed", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "gray-plugin-s0r-"));
+  const dir = mkdtempSync(join(tmpdir(), "gray-rev-"));
+  const savedEnv = {
+    HOME: process.env.HOME,
+    GRAY_CLIENT_DATA_DIR: process.env.GRAY_CLIENT_DATA_DIR,
+    GRAY_LOCAL_DATA_DIR: process.env.GRAY_LOCAL_DATA_DIR,
+  };
   try {
+    const cleanHome = join(dir, "h");
+    mkdirSync(cleanHome, { recursive: true });
+    process.env.HOME = cleanHome;
+    delete process.env.GRAY_CLIENT_DATA_DIR;
+    delete process.env.GRAY_LOCAL_DATA_DIR;
+
+    // Default HOME resolution without localDataDir never leaks the host user's ~/.gray-client or ~/.gray-local.
+    const hooksInCleanHome = await GrayAuthPlugin({ magpie: {} }, { modelPort: 0, heartbeat: false });
+    assert.equal(hooksInCleanHome.tool, undefined);
+
     const absentDir = join(dir, "absent");
-    const hooksWithoutLocal = await GrayAuthPlugin({ magpie: {} }, { localDataDir: absentDir, s0rPort: 0 });
+    const hooksWithoutLocal = await GrayAuthPlugin({ magpie: {} }, { localDataDir: absentDir, modelPort: 0, heartbeat: false });
     assert.equal(hooksWithoutLocal.tool, undefined);
 
-    const installedDir = join(dir, "installed");
+    const installedDir = join(dir, "i");
     mkdirSync(installedDir, { recursive: true });
     writeFileSync(join(installedDir, "tokens.json"), JSON.stringify({ localProxyToken: "tok", uiAuthToken: "ui" }));
-    const hooksWithLocal = await GrayAuthPlugin({ magpie: {} }, { localDataDir: installedDir, s0rPort: 0 });
+    const hooksWithLocal = await GrayAuthPlugin({ magpie: {} }, { localDataDir: installedDir, modelPort: 0, heartbeat: false });
     assert.equal(typeof hooksWithLocal.tool?.gray_request_reveal?.execute, "function");
+    assert.doesNotMatch(hooksWithLocal.tool.gray_request_reveal.description, /tool arguments/i);
 
     // Keep-data uninstall marker suppresses stale gray_request_reveal registration.
     writeFileSync(join(installedDir, ".uninstalled"), "");
-    const hooksAfterKeepUninstall = await GrayAuthPlugin({ magpie: {} }, { localDataDir: installedDir, s0rPort: 0 });
+    const hooksAfterKeepUninstall = await GrayAuthPlugin({ magpie: {} }, { localDataDir: installedDir, modelPort: 0, heartbeat: false });
     assert.equal(hooksAfterKeepUninstall.tool, undefined);
 
     // Pre-aborted reveal over an unreachable reveal.sock rejects cleanly without unhandled socket errors.
     rmSync(join(installedDir, ".uninstalled"));
     mkdirSync(join(installedDir, ".ipc"), { recursive: true });
-    writeFileSync(join(installedDir, ".ipc", "reveal.sock"), "");
+    const staleSockPath = join(installedDir, ".ipc", "reveal.sock");
+    // Leave a genuine stale Unix domain socket (no listener) so connect() returns ECONNREFUSED on both macOS and Linux.
+    execFileSync(
+      process.execPath,
+      ["-e", 'require("node:net").createServer().listen(process.argv[1], () => process.exit(0))', staleSockPath],
+    );
     const preAborted = AbortSignal.abort();
     await assert.rejects(
       hooksWithLocal.tool.gray_request_reveal.execute(
@@ -529,8 +716,9 @@ test("GrayAuthPlugin registers gray_request_reveal only when local Gray is insta
       let body = "";
       req.on("data", (c) => { body += c; });
       req.on("end", () => {
-        if (req.url === "/") {
-          res.writeHead(200, { "Content-Type": "text/html" }).end(`<script>window.__GRAY_UI_TOKEN__=${JSON.stringify(uiToken)};</script>`);
+        if (req.url.startsWith("/api/ui/proof?")) {
+          const nonce = new URL(req.url, "http://127.0.0.1").searchParams.get("nonce") ?? "";
+          res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ proof: uiListenerProof(uiToken, req.socket.localPort, nonce) }));
           return;
         }
         if (req.url === "/api/overview") {
@@ -570,6 +758,10 @@ test("GrayAuthPlugin registers gray_request_reveal only when local Gray is insta
     }
 
   } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });

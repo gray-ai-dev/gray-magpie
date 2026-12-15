@@ -1,25 +1,26 @@
 // Gray (gray.ai) provider plugin for Magpie and OpenCode.
 //
 // Two ways to sign in: a Gray API key (gray_key_...), checked at Gray's API (https://api.gray.ai),
-// or the Gray client on this machine (Gray Local, ~/.gray-local), which holds the key itself: the
+// or the Gray client on this machine (Gray Client, ~/.gray-client or legacy ~/.gray-local), which holds the key itself: the
 // plugin then sends every request through the client's local proxy with the client's local token,
 // and keeps no Gray key at all. The plugin discovers per-key scoped models and live pricing from
 // GET /v1/models; reads prepaid USD credit balance and spend limits from GET /v1/key; relays Chat
 // Completions, Responses, Anthropic Messages, Gemini (/v1beta/models/...) and System One natively,
 // without modifying request bodies. Routing is not set here: the Gray client sets it per session
 // when it runs on this machine, and requests go through its local proxy; without it, the key's own
-// defaults at Gray apply. A request's own x-gray-routing / x-gray-routing-params headers go on as
-// they came.
+// defaults at Gray apply. A request's own x-gray-routing header goes on as it came.
 
-import { abortable, createLocalFinder, isLoopbackHost, loopbackFetch, readLocalGrayState, rewriteLocalUrl, underOrigin } from "./local.mjs"
+import { abortable, createLocalFinder, isLoopbackHost, loopbackFetch, postLocalHeartbeat, readLocalGrayState, rewriteLocalUrl, underOrigin } from "./local.mjs"
+import { DEFAULT_MODEL_PANEL_PORT, startModelPanelService } from "./src/model-panel-service.mjs"
+import { createModelCoordinator } from "./src/model-privacy.mjs"
 import { executeRevealRequest } from "./src/reveal-client.mjs"
-import { DEFAULT_S0R_PANEL_PORT, startS0rPanelService } from "./src/s0r-panel-service.mjs"
-import { createS0rCoordinator } from "./src/s0r-privacy.mjs"
 import pkg from "./package.json" with { type: "json" }
 
 const MAGPIE_PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]{1,24}_[2-7a-z]{8}\}\}/
-let s0rService = null
-let currentS0r = null
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000
+let modelPanelService = null
+let currentModelCoordinator = null
+let activeHeartbeat = null
 
 const ID = "gray"
 const DEFAULT_ORIGIN = "https://api.gray.ai"
@@ -108,7 +109,7 @@ function resolveOrigin(pluginOptions, auth, provider) {
 
 /**
  * The account's address at Gray, the only one its key goes to: its origin, unless that is one of
- * Gray Local's own addresses (as Gray Local's wiring writes into a provider's baseURL); then the
+ * Gray Client's own addresses (as a client's wiring writes into a provider's baseURL); then the
  * next one set that is not, else Gray's. `pinned`: whether that address was set (Gray's default
  * included), rather than taken as Gray's for want of one.
  */
@@ -281,9 +282,9 @@ function readLiveOptions(magpie) {
   return {}
 }
 
-// ---- Gray Local (the local client's proxy takes the account's requests) ------
+// ---- Gray Client (the local client's proxy takes the account's requests) ------
 
-// Whether requests go through Gray Local: the plugin's options first, then Magpie's two switches.
+// Whether requests go through Gray Client: the plugin's options first, then Magpie's two switches.
 // Used when it runs, by default; required only when asked.
 function localSwitches(pluginOptions, liveOptions) {
   const flag = (...values) => values.find((v) => typeof v === "boolean")
@@ -299,9 +300,9 @@ function localUsable(found) {
 }
 
 function localUnavailableReason(found) {
-  if (!found) return "Gray Local is not installed."
-  if (found.running && found.configured === false) return `Gray Local (${found.proxyBaseUrl}) has no Gray API key configured.`
-  return found.installed ? `Gray Local (${found.proxyBaseUrl}) is not running.` : "Gray Local is not installed."
+  if (!found) return "The Gray app is not installed."
+  if (found.running && found.configured === false) return `The Gray app (${found.proxyBaseUrl}) has no Gray API key configured.`
+  return found.installed ? `The Gray app (${found.proxyBaseUrl}) is not running.` : "The Gray app is not installed."
 }
 
 // An address in a message: its origin, which holds no path, query or credentials; never the text
@@ -315,7 +316,7 @@ const originOf = (url) => {
 }
 
 /**
- * The root Gray Local sends a request under, as its proxy joins them (gray-local
+ * The root Gray Client sends a request under, as its proxy joins them (gray-client
  * core/proxy/server.ts): its upstream's path, less one trailing slash, with the request's own
  * path (/v1/... or /v1beta/...) after it. It reaches the account's gateway when it equals the
  * account's origin, as normalizeOrigin writes one. "" when it cannot be parsed.
@@ -338,21 +339,21 @@ function forwardsElsewhere(found, remote, pinned) {
 function elsewhereOf(upstream, remote) {
   const theirs = originOf(upstream || "")
   const ours = originOf(remote)
-  if (upstream && theirs === ours) return `Gray Local forwards to another path on ${ours} than this account is set to`
-  return `Gray Local forwards to ${upstream ? theirs : "another Gray address"}, while this account is set to ${ours}`
+  if (upstream && theirs === ours) return `The Gray app forwards to another path on ${ours} than this account is set to`
+  return `The Gray app forwards to ${upstream ? theirs : "another Gray address"}, while this account is set to ${ours}`
 }
 
 /**
  * Where a request goes, decided from its address before any credential is chosen:
  *
- *   - one of Gray Local's own addresses: through the client, with its token, or refused; a Gray key
+ *   - one of Gray Client's own addresses: through the client, with its token, or refused; a Gray key
  *     never goes there, whatever the switches say
  *   - the account's address at Gray (`remote`): through the client when it is used and takes it,
- *     else straight to Gray, or refused when Gray Local is required. An account set to a gateway
+ *     else straight to Gray, or refused when Gray Client is required. An account set to a gateway
  *     (`pinned`, Gray's default included) goes through the client only when the client forwards
  *     there too, its paths compared as the client's proxy joins them (`notify` says once why it
  *     does not)
- *   - any other address (a model's own): straight there as before, or refused when Gray Local is
+ *   - any other address (a model's own): straight there as before, or refused when Gray Client is
  *     required, as the client forwards to Gray only
  *
  * `{ through, base }`: the client found running with a Gray key, and the origin whose path the
@@ -363,15 +364,15 @@ async function localRouteOf(url, { local, origin, remote, pinned, switches, sign
   const toClient = local.owns(url)
   if (!toClient && !underOrigin(url, remote)) {
     if (!switches.strictLocal) return { through: null }
-    return { refused: `Gray Local is required, and it forwards to ${originOf(remote)} only; this request is aimed at ${originOf(url)}.` }
+    return { refused: `The Gray app is required, and it forwards to ${originOf(remote)} only; this request is aimed at ${originOf(url)}.` }
   }
   if (!toClient && !switches.preferLocal && !switches.strictLocal) return { through: null }
   const found = await abortable(local.find(), signal)
   if (localUsable(found)) {
     if (!toClient && forwardsElsewhere(found, remote, pinned)) {
       const elsewhere = elsewhereOf(found.upstreamBaseUrl, remote)
-      if (switches.strictLocal) return { refused: `Gray Local is required, and ${elsewhere}.` }
-      notify?.(`${elsewhere}: its requests go straight to ${originOf(remote)}, not through Gray Local.`)
+      if (switches.strictLocal) return { refused: `The Gray app is required, and ${elsewhere.replace(/^The /, "the ")}.` }
+      notify?.(`${elsewhere}: its requests go straight to ${originOf(remote)}, not through the Gray app.`)
       return { through: null }
     }
     const base = !toClient ? remote : underOrigin(url, origin) ? origin : originOf(url)
@@ -389,12 +390,12 @@ function localUnavailable(reason) {
   )
 }
 
-// What a request gets when Gray Local, or Gray with the account's key, answered it with a redirect,
+// What a request gets when Gray Client, or Gray with the account's key, answered it with a redirect,
 // which is never followed: its body and the token or key would go wherever the redirect says. Only what Fetch would follow, a redirect
 // status with a Location; any other 3xx, such as a 304 and its ETag, goes to the caller as it came.
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 const isRedirect = (res) => REDIRECT_STATUSES.has(res.status) && res.headers.has("location")
-function redirected(status, who = "Gray Local") {
+function redirected(status, who = "The Gray app") {
   return new Response(
     JSON.stringify({ type: "error", error: { type: "api_error", code: "gray_api_redirected", message: `${who} answered with a redirect (${status}), and the plugin follows none: the request stops here.` } }),
     { status: 502, headers: { "content-type": "application/json" } },
@@ -583,6 +584,20 @@ function selectGenerationProtocols(id, { declared, all, native, hasTranslatedFla
   return allGen
 }
 
+function slugOfModelId(id) {
+  const slash = id.indexOf("/")
+  return slash > 0 && slash < id.length - 1 ? id.slice(slash + 1) : id
+}
+
+function displayNameOfModel(m, id) {
+  const explicit = text(m?.display_name)
+  if (explicit) return explicit
+  const raw = text(m?.name)
+  if (!raw || raw === id) return slugOfModelId(id)
+  const prefixed = /^[^:\s][^:]{0,39}:\s+(.+)$/.exec(raw)
+  return prefixed ? prefixed[1].trim() : raw
+}
+
 function mapModel(m, origin) {
   const id = text(m?.id)
   if (!id) return null
@@ -607,7 +622,7 @@ function mapModel(m, origin) {
 
   return {
     id,
-    name: text(m?.display_name) || text(m?.name) || id,
+    name: displayNameOfModel(m, id),
     api: { id, url: apiUrl, npm: primaryNpm },
     ...(also.length > 0 ? { also } : {}),
     ...(decides ? { decides: true } : {}),
@@ -754,7 +769,7 @@ function formatUsage(data, { auth, cardActions } = {}) {
 //     redirect  followed as the host asked
 //
 // - x-magpie-*: Magpie's own headers, for the plugin to read (Magpie's host takes them off every
-//   fetch it carries; Gray Local's transport is not one). The client names a session from four of
+//   fetch it carries; Gray Client's transport is not one). The client names a session from four of
 //   them: the session's two, the subagent's parent (Magpie 0.1.5823 on, for a nested subagent) and
 //   the agent that sent the request (MAGPIE_SESSION_HEADERS).
 // - Gray's local-only ids (LOCAL_ONLY_HEADERS): what gray dsh's DeepSeek Harness plugin and Gray's
@@ -935,17 +950,46 @@ function setCredential(h, pathname, credential) {
  * it carries is outgoing's (TO_CLIENT). Sent over a direct loopback connection (loopbackFetch),
  * never following a redirect.
  */
-async function sendThroughLocal({ url, pathname, req, init, h, through, base, local, notify }) {
-  if (typeof init.body === "string" && MAGPIE_PLACEHOLDER_RE.test(init.body)) {
+async function decodeBodyForInspection(req, init, signal) {
+  if (typeof init.body === "string") return { text: init.body, nextInit: init }
+  if (ArrayBuffer.isView(init.body)) {
+    return {
+      text: Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString("utf8"),
+      nextInit: init,
+    }
+  }
+  if (init.body instanceof ArrayBuffer) {
+    return { text: Buffer.from(init.body).toString("utf8"), nextInit: init }
+  }
+  if (req && init.body === undefined && req.body !== null) {
+    const buf = Buffer.from(await abortable(req.arrayBuffer(), signal))
+    return { text: buf.toString("utf8"), nextInit: { ...init, body: buf } }
+  }
+  return { text: "", nextInit: init }
+}
+
+async function sendThroughLocal({ url, pathname, req, init, h, through, base, local, notify, heartbeat, heartbeatSlot, heartbeatAuthMode }) {
+  const { text: bodyText, nextInit } = await decodeBodyForInspection(req, init, init.signal !== undefined ? init.signal : req?.signal)
+  const hasMagpiePlaceholder = Boolean(bodyText && MAGPIE_PLACEHOLDER_RE.test(bodyText))
+  const slotFields = heartbeatSlot && heartbeatAuthMode
+    ? { slot: heartbeatSlot, signedIn: true, authMode: heartbeatAuthMode }
+    : {}
+  if (hasMagpiePlaceholder) {
     notify?.("Magpie redaction is active on Gray; enable 'Send requests unmasked' (magpie provider set gray unmasked=yes) to avoid double-masking.")
+    heartbeat?.report({ ...slotFields, doubleMaskingDetected: true })
   }
   const sent = outgoing(TO_CLIENT, url, h, { keepSession: through.dropsMagpieHeaders === true, keepLocalIds: through.dropsLocalIds === true })
   setCredential(h, pathname, through.localProxyToken)
   h.delete("host")
   const target = rewriteLocalUrl(sent, through.proxyBaseUrl, base)
   try {
-    const res = await loopbackFetch(target, req ? await requestInit(req, init, h) : { ...init, headers: h })
-    if (!isRedirect(res)) return res
+    const res = await loopbackFetch(target, req ? await requestInit(req, nextInit, h) : { ...nextInit, headers: h })
+    if (!isRedirect(res)) {
+      if (res.ok && bodyText && !hasMagpiePlaceholder) {
+        heartbeat?.report({ ...slotFields, unmaskedVerified: true })
+      }
+      return res
+    }
     res.body?.cancel().catch(() => {})
     return redirected(res.status)
   } catch (error) {
@@ -958,8 +1002,8 @@ async function sendThroughLocal({ url, pathname, req, init, h, through, base, lo
 // `origin` (the account's, as set), `remote` and `pinned` (its address at Gray, remoteOf) and
 // `local` (a createLocalFinder): where each request goes is localRouteOf's; without `local` every
 // request goes straight to its address. `notify(message)`: says once why a request does not go
-// through Gray Local when it runs.
-function createGrayFetch({ key, pluginOptions, getLiveOptions, origin, remote = origin, pinned = false, local, notify }) {
+// through Gray Client when it runs.
+function createGrayFetch({ key, pluginOptions, getLiveOptions, origin, remote = origin, pinned = false, local, notify, heartbeat, heartbeatSlot }) {
   return async (input, given) => {
     const init = initOf(given)
     const req = input instanceof Request ? input : null
@@ -974,7 +1018,12 @@ function createGrayFetch({ key, pluginOptions, getLiveOptions, origin, remote = 
       const signal = init.signal !== undefined ? init.signal : req?.signal
       const route = await localRouteOf(url, { local, origin, remote, pinned, switches: localSwitches(pluginOptions, liveOptions), signal, notify })
       if (route.refused) return localUnavailable(route.refused)
-      if (route.through) return sendThroughLocal({ url, pathname, req, init, h, through: route.through, base: route.base, local, notify })
+      if (route.through) {
+        return sendThroughLocal({
+          url, pathname, req, init, h, through: route.through, base: route.base, local, notify, heartbeat,
+          heartbeatSlot, heartbeatAuthMode: "api",
+        })
+      }
     }
 
     // Straight to the address (sendOn calls globalThis.fetch, so Magpie's per-account proxy wrapper
@@ -1000,7 +1049,7 @@ function createGrayFetch({ key, pluginOptions, getLiveOptions, origin, remote = 
  * client that forwards there too, as a keyed account does, or is refused. Refused requests send
  * nothing (503 gray_local_unavailable).
  */
-function createLocalOnlyFetch({ origin, remote = origin, pinned = false, local, notify }) {
+function createLocalOnlyFetch({ origin, remote = origin, pinned = false, local, notify, heartbeat, heartbeatSlot = "local" }) {
   return async (input, given) => {
     const init = initOf(given)
     const req = input instanceof Request ? input : null
@@ -1017,7 +1066,10 @@ function createLocalOnlyFetch({ origin, remote = origin, pinned = false, local, 
     // even when a request aims directly at the client's own loopback address
     if (forwardsElsewhere(found, remote, pinned)) return localUnavailable(`${elsewhereOf(found.upstreamBaseUrl, remote)}.`)
     const h = new Headers(init.headers ?? req?.headers)
-    return sendThroughLocal({ url, pathname, req, init, h, through: found, base, local, notify })
+    return sendThroughLocal({
+      url, pathname, req, init, h, through: found, base, local, notify, heartbeat,
+      heartbeatSlot, heartbeatAuthMode: "local",
+    })
   }
 }
 
@@ -1036,7 +1088,7 @@ function createAuthFailedFetch() {
 
 /**
  * The fetch of an account with no Gray key the plugin can use (a stored sign-in it cannot read):
- * with Gray Local required nothing is sent, nor is anything sent to one of Gray Local's own
+ * with Gray Client required nothing is sent, nor is anything sent to one of Gray Client's own
  * addresses; otherwise the request goes as the host made it, with the host's credential, less what
  * its destination may not get (outgoing): the account's address at Gray (`remote`), or a model's
  * own. Returned whenever the loader runs, so that the host, and OpenCode's adapter, never pick
@@ -1047,9 +1099,9 @@ function createUnsignedFetch({ pluginOptions, getLiveOptions, local, remote }) {
     const init = initOf(given)
     const req = input instanceof Request ? input : null
     const url = req ? req.url : String(input)
-    if (local.owns(url)) return localUnavailable("This Gray account has no key the plugin can read, and Gray Local's own address takes none: sign in to Gray again.")
+    if (local.owns(url)) return localUnavailable("This Gray account has no key the plugin can read, and the Gray app's own address takes none: sign in to Gray again.")
     if (localSwitches(pluginOptions, getLiveOptions()).strictLocal) {
-      return localUnavailable("Gray Local is required, and this Gray account's stored sign-in cannot be read: sign in to Gray again.")
+      return localUnavailable("The Gray app is required, and this Gray account's stored sign-in cannot be read: sign in to Gray again.")
     }
     const h = new Headers(init.headers ?? req?.headers)
     if (!underOrigin(url, remote)) return sendOn(outgoing(TO_MODEL, url, h), req, init, h)
@@ -1057,7 +1109,147 @@ function createUnsignedFetch({ pluginOptions, getLiveOptions, local, remote }) {
   }
 }
 
+// ---- Local heartbeat ---------------------------------------------------------
+
+const MAX_HEARTBEAT_SLOTS = 32
+
+/** Non-transmitted internal slot key so multi-account Magpie pools never clobber one another. */
+function accountSlotKey(auth) {
+  if (isLocalAccount(auth)) return "local"
+  return `api:${text(auth?.metadata?.keyId) || text(auth?.uid) || text(auth?.accountId) || "default"}`
+}
+
+/**
+ * Periodically pushes the plugin's own observed status (installed, signed in, auth mode, clean vs
+ * double-masked requests) to Gray Client over authenticated loopback. Never reads Magpie config
+ * files; coalesces rapid state changes into at most one in-flight POST at a time; tracks account
+ * slots deterministically and keeps `doubleMaskingDetected` sticky until sign-out or reload.
+ */
+function createMagpieHeartbeat({ enabled, dataDir, intervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS, now, timers, push }) {
+  if (!enabled) return { start() {}, report() {}, stop() {} }
+  const send = push ?? ((payload) => postLocalHeartbeat(payload, {
+    dataDir,
+    ...(now ? { now } : {}),
+    ...(timers ? { timers } : {}),
+  }))
+  const slots = new Map()
+  const state = {
+    pluginVersion: pkg.version,
+    signedIn: false,
+    authMode: undefined,
+    unmaskedVerified: undefined,
+    doubleMaskingDetected: undefined,
+  }
+  let timer = null
+  let started = false
+  let stopped = false
+  let inFlight = false
+  let dirty = false
+
+  const snapshot = () => ({
+    pluginVersion: state.pluginVersion,
+    signedIn: state.signedIn,
+    ...(state.signedIn && state.authMode ? { authMode: state.authMode } : {}),
+    ...(state.signedIn && state.unmaskedVerified !== undefined ? { unmaskedVerified: state.unmaskedVerified } : {}),
+    ...(state.signedIn && state.doubleMaskingDetected !== undefined ? { doubleMaskingDetected: state.doubleMaskingDetected } : {}),
+  })
+
+  const pushNow = () => {
+    if (stopped) return
+    if (inFlight) {
+      dirty = true
+      return
+    }
+    inFlight = true
+    dirty = false
+    void Promise.resolve()
+      .then(() => send(snapshot()))
+      .catch(() => false)
+      .finally(() => {
+        inFlight = false
+        if (dirty && !stopped) pushNow()
+      })
+  }
+
+  return {
+    start() {
+      if (stopped || started) return
+      started = true
+      pushNow()
+      const ms = Number(intervalMs)
+      if (Number.isFinite(ms) && ms > 0) {
+        timer = setInterval(pushNow, ms)
+        timer.unref?.()
+      }
+    },
+    report(patch) {
+      if (stopped || !patch || typeof patch !== "object") return
+      const prevSignedIn = state.signedIn
+      const prevAuthMode = state.authMode
+      const prevUnmasked = state.unmaskedVerified
+      const prevDouble = state.doubleMaskingDetected
+
+      if (patch.signedIn === false) {
+        if (typeof patch.slot === "string" && patch.slot) slots.delete(patch.slot)
+        else slots.clear()
+      } else if (patch.signedIn === true) {
+        const mode = patch.authMode === "local" || patch.authMode === "api" ? patch.authMode : "api"
+        const key = typeof patch.slot === "string" && patch.slot ? patch.slot : mode
+        if (!slots.has(key) && slots.size >= MAX_HEARTBEAT_SLOTS) {
+          const oldest = slots.keys().next().value
+          if (oldest !== undefined) slots.delete(oldest)
+        }
+        slots.set(key, mode)
+      }
+
+      if (patch.signedIn !== undefined) {
+        let anyLocal = false
+        let anyApi = false
+        for (const mode of slots.values()) {
+          if (mode === "local") anyLocal = true
+          else if (mode === "api") anyApi = true
+        }
+        state.signedIn = anyLocal || anyApi
+        state.authMode = anyLocal ? "local" : anyApi ? "api" : undefined
+        if (!state.signedIn) {
+          state.unmaskedVerified = undefined
+          state.doubleMaskingDetected = undefined
+        }
+      }
+
+      if (patch.doubleMaskingDetected === true) {
+        state.doubleMaskingDetected = true
+        state.unmaskedVerified = false
+      } else if (patch.unmaskedVerified === true && state.doubleMaskingDetected !== true) {
+        state.unmaskedVerified = true
+        state.doubleMaskingDetected = false
+      }
+
+      const changed = state.signedIn !== prevSignedIn
+        || state.authMode !== prevAuthMode
+        || state.unmaskedVerified !== prevUnmasked
+        || state.doubleMaskingDetected !== prevDouble
+      if (changed) pushNow()
+    },
+    stop() {
+      stopped = true
+      dirty = false
+      if (timer) {
+        clearInterval(timer)
+        timer = null
+      }
+    },
+  }
+}
+
 // ---- Plugin factory ----------------------------------------------------------
+
+function resolveModelPanelPort(pluginOptions) {
+  const hasValue = (v) => v !== undefined && v !== null && String(v).trim() !== ""
+  const raw = pluginOptions?.modelPort
+  const parsed = hasValue(raw) ? Number(raw) : DEFAULT_MODEL_PANEL_PORT
+  return Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535 ? parsed : DEFAULT_MODEL_PANEL_PORT
+}
 
 export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
   const magpie = input?.magpie
@@ -1069,21 +1261,36 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
     ...(pluginOptions?.localNow ? { now: pluginOptions.localNow } : {}),
     ...(pluginOptions?.localTimers ? { timers: pluginOptions.localTimers } : {}),
   })
-  const rawS0rPort = pluginOptions?.s0rPort
-  const parsedS0rPort = rawS0rPort === undefined || rawS0rPort === null || String(rawS0rPort).trim() === "" ? DEFAULT_S0R_PANEL_PORT : Number(rawS0rPort)
-  const s0rPort = Number.isInteger(parsedS0rPort) && parsedS0rPort >= 0 && parsedS0rPort <= 65535 ? parsedS0rPort : DEFAULT_S0R_PANEL_PORT
-  if (magpie && s0rPort > 0) {
-    currentS0r = createS0rCoordinator({ dataDir: localDataDir, rawOptions: pluginOptions })
-    if (s0rService && s0rService.port !== s0rPort) {
-      s0rService.stop()
-      s0rService = null
+  const modelPort = resolveModelPanelPort(pluginOptions)
+  if (magpie && modelPort > 0) {
+    currentModelCoordinator = createModelCoordinator({ dataDir: localDataDir, rawOptions: pluginOptions })
+    if (modelPanelService && modelPanelService.port !== modelPort) {
+      modelPanelService.stop()
+      modelPanelService = null
     }
-    if (!s0rService) {
-      s0rService = startS0rPanelService({ port: s0rPort, getCoordinator: () => currentS0r })
+    if (!modelPanelService) {
+      modelPanelService = startModelPanelService({ port: modelPort, getCoordinator: () => currentModelCoordinator })
     }
-  } else if (magpie && s0rPort === 0 && s0rService) {
-    s0rService.stop()
-    s0rService = null
+  } else if (magpie && modelPort === 0 && modelPanelService) {
+    modelPanelService.stop()
+    modelPanelService = null
+  }
+  if (activeHeartbeat) {
+    activeHeartbeat.stop()
+    activeHeartbeat = null
+  }
+  const heartbeatEnabled = Boolean(magpie) && pluginOptions?.heartbeat !== false
+  const heartbeat = createMagpieHeartbeat({
+    enabled: heartbeatEnabled,
+    dataDir: localDataDir,
+    intervalMs: pluginOptions?.heartbeatIntervalMs,
+    now: pluginOptions?.localNow,
+    timers: pluginOptions?.localTimers,
+    push: pluginOptions?.heartbeatPush,
+  })
+  if (heartbeatEnabled) {
+    activeHeartbeat = heartbeat
+    heartbeat.start()
   }
   // Set when config() fills in Gray's built-in default api because the user configured no gateway.
   let autoDefaultApi = ""
@@ -1093,7 +1300,7 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
   // Any explicit provider gateway set in cfg.provider.gray before config() ran, so authorizeLocal
   // enforces the exact same pinned gateway as loader, models, and usage.
   let configuredProvider = undefined
-  // where keys are checked: never one of Gray Local's addresses
+  // where keys are checked: never one of Gray Client's addresses
   const accountOrigin = () => resolveRemoteOrigin(pluginOptions, null, configuredProvider, local, autoDefaultApi)
   const getLiveOptions = () => readLiveOptions(magpie)
   // each message once for this load, in Magpie's log and as a notice
@@ -1116,10 +1323,12 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
     const checked = await verifyKey(accountOrigin(), key, { signal })
     if (!checked.ok) return { type: "failed", error: checked.error }
     const info = checked.data
+    const accountId = text(info.name) || text(info.label) || maskKey(key)
+    heartbeat.report({ slot: `api:${text(info.id) || accountId || "default"}`, signedIn: true, authMode: "api" })
     return {
       type: "success",
       key,
-      accountId: text(info.name) || text(info.label) || maskKey(key),
+      accountId,
       ...(text(info.id) ? { uid: text(info.id) } : {}),
       metadata: compactObject({ keyId: text(info.id) }),
     }
@@ -1201,6 +1410,7 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
         return { type: "failed", error: `The Gray app could not confirm a working Gray API key (${errorMessageOf(r.body, `it answered ${r.status}`)}). Check the key in the Gray app, then try again.` }
       }
     }
+    heartbeat.report({ slot: "local", signedIn: true, authMode: "local" })
     return { type: "success", key: LOCAL_SENTINEL_KEY, accountId: "Gray app", metadata: { mode: "local" } }
   }
 
@@ -1238,7 +1448,7 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
               description:
                 "Request local user approval to inspect the original value behind a redacted Gray privacy placeholder (e.g. ⟦REDACTED:3f2a7c1|ORG⟧). " +
                 "Call this ONLY when you cannot complete the task using the placeholder, its description, or local computation (such as `run_code` if available). " +
-                "Do NOT call this just to echo, copy, format, or pass a placeholder into replies or tool arguments, because Gray restores placeholders automatically. " +
+                "Do NOT call this just to echo, copy, or format a placeholder, because Gray restores placeholders automatically. " +
                 "If the user declines a request, do not call this tool for the same placeholder again; finish the task as best you can or explain what you could not do.",
               args: {
                 type: "object",
@@ -1270,6 +1480,7 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
       id: ID,
       async models(provider, { auth, signal } = {}) {
         if (isLocalAccount(auth)) {
+          heartbeat.report({ slot: "local", signedIn: true, authMode: "local" })
           // through the Gray client, which reads the list with its own key; never "expired": the
           // account holds no key to renew
           const origin = resolveOrigin(pluginOptions, auth, provider)
@@ -1288,6 +1499,7 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
           }
         }
         const key = resolveKey(auth)
+        const slot = accountSlotKey(auth)
         const origin = resolveOrigin(pluginOptions, auth, provider)
         let r
         try {
@@ -1296,12 +1508,14 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
           return provider?.models ?? {}
         }
         if (key && (r.status === 401 || r.status === 403)) {
+          heartbeat.report({ slot, signedIn: false })
           throw Object.assign(
             new Error(`Gray refused this API key (${errorMessageOf(r.body, "unauthorized")}) — sign in again.`),
             { signIn: "expired" },
           )
         }
         if (!r.ok) return provider?.models ?? {}
+        if (key) heartbeat.report({ slot, signedIn: true, authMode: "api" })
         const mapped = modelsFromCatalog(r.body, origin)
         return Object.keys(mapped).length > 0 ? mapped : (provider?.models ?? {})
       },
@@ -1338,22 +1552,26 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
           return { fetch: createAuthFailedFetch() }
         }
         if (isLocalAccount(auth)) {
+          heartbeat.report({ slot: "local", signedIn: true, authMode: "local" })
           // no key: the stand-in is the SDK's only, and the fetch puts the client's token in its place
           const origin = resolveOrigin(pluginOptions, auth, provider)
           const { origin: remote, pinned } = remoteOf(pluginOptions, auth, provider, local, autoDefaultApi)
-          return { baseURL: `${origin}/v1`, apiKey: LOCAL_SENTINEL_KEY, fetch: createLocalOnlyFetch({ origin, remote, pinned, local, notify }) }
+          return { baseURL: `${origin}/v1`, apiKey: LOCAL_SENTINEL_KEY, fetch: createLocalOnlyFetch({ origin, remote, pinned, local, notify, heartbeat, heartbeatSlot: "local" }) }
         }
         const key = resolveKey(auth)
+        const slot = accountSlotKey(auth)
         if (!key) {
+          heartbeat.report({ slot, signedIn: false })
           const remote = remoteOf(pluginOptions, auth, provider, local, autoDefaultApi).origin
           return { fetch: createUnsignedFetch({ pluginOptions, getLiveOptions, local, remote }) }
         }
+        heartbeat.report({ slot, signedIn: true, authMode: "api" })
         const origin = resolveOrigin(pluginOptions, auth, provider)
         const { origin: remote, pinned } = remoteOf(pluginOptions, auth, provider, local, autoDefaultApi)
         return {
           baseURL: `${origin}/v1`,
           apiKey: key,
-          fetch: createGrayFetch({ key, pluginOptions, getLiveOptions, origin, remote, pinned, local, notify }),
+          fetch: createGrayFetch({ key, pluginOptions, getLiveOptions, origin, remote, pinned, local, notify, heartbeat, heartbeatSlot: slot }),
         }
       },
 
@@ -1364,23 +1582,32 @@ export const GrayAuthPlugin = async (input, pluginOptions = {}) => {
         } catch {
           return { windows: [], error: "Could not read stored Gray sign-in.", signIn: "kept" }
         }
-        if (isLocalAccount(auth)) return localUsage(auth, provider, signal)
+        if (isLocalAccount(auth)) {
+          heartbeat.report({ slot: "local", signedIn: true, authMode: "local" })
+          return localUsage(auth, provider, signal)
+        }
         const key = resolveKey(auth)
-        if (!key) return { windows: [], error: "Not signed in to Gray.", signIn: "expired" }
+        const slot = accountSlotKey(auth)
+        if (!key) {
+          heartbeat.report({ slot, signedIn: false })
+          return { windows: [], error: "Not signed in to Gray.", signIn: "expired" }
+        }
         const checked = await verifyKey(resolveRemoteOrigin(pluginOptions, auth, provider, local, autoDefaultApi), key, { signal })
         if (!checked.ok) {
+          heartbeat.report(checked.authFailed ? { slot, signedIn: false } : { slot, signedIn: true, authMode: "api" })
           return {
             windows: [],
             error: checked.error,
             signIn: checked.authFailed ? "expired" : "kept",
           }
         }
+        heartbeat.report({ slot, signedIn: true, authMode: "api" })
         return formatUsage(checked.data, { auth, cardActions: Boolean(magpie?.cardActions) })
       },
 
       action: async (_getAuth, _provider, { id } = {}) => {
-        if (id === "top-up") return { url: `${consoleOrigin}/#/app/credits` }
-        if (id === "activity") return { url: `${consoleOrigin}/#/app/activity` }
+        if (id === "top-up") return { url: `${consoleOrigin}/app/credits` }
+        if (id === "activity") return { url: `${consoleOrigin}/app/activity` }
         return { message: "Unknown Gray action." }
       },
 
@@ -1439,6 +1666,7 @@ export const _internal = {
   createAuthFailedFetch,
   createGrayFetch,
   createLocalOnlyFetch,
+  createMagpieHeartbeat,
   dateFromUnix,
   envKey,
   extractApiKeys,
@@ -1454,6 +1682,7 @@ export const _internal = {
   positiveInt,
   preferredProtocols,
   resolveKey,
+  resolveModelPanelPort,
   resolveOrigin,
   resolveRemoteOrigin,
   resolvePricePerMillion,

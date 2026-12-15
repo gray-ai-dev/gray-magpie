@@ -1,21 +1,37 @@
-// Tiny loopback HTTP service for the Magpie Settings → Plugins panel (Gray S0R Small).
+// Tiny loopback HTTP service for the Magpie Settings → Plugins local model panel.
 // Zero external dependencies, strict Host + Origin + per-run token CSRF guard, and
 // native Magpie theme/language/height integration via parent-frame postMessage bridge.
 
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
+import {
+  MODEL_APPROX_SIZE_MB,
+  MODEL_DISPLAY_NAME,
+  MODEL_LABEL,
+  MODEL_VERSION,
+} from "./model-config.mjs";
+import { MODEL_ENTRY_ID } from "./model-privacy.mjs";
 
-export const DEFAULT_S0R_PANEL_PORT = 5328;
+export const DEFAULT_MODEL_PANEL_PORT = 5328;
 const MAX_BODY = 16 * 1024;
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
 function panelHtml(token) {
+  const safeTitle = escapeHtml(MODEL_LABEL);
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="gray-panel-token" content="${token}">
-<title>Gray S0R Small</title>
+<title>${safeTitle}</title>
 <style>
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
@@ -73,7 +89,7 @@ function panelHtml(token) {
 <body>
   <div class="row">
     <div class="head">
-      <span class="title">Gray S0R Small</span>
+      <span class="title">${safeTitle}</span>
       <span id="badge" class="badge" data-tone="neutral"><span class="dot" hidden></span><span id="badgeText">Checking</span></span>
     </div>
     <button id="actionBtn" type="button" hidden></button>
@@ -87,8 +103,19 @@ function panelHtml(token) {
 </html>`;
 }
 
-const PANEL_JS = `(() => {
-  const S0R_MODEL_ID = "s0r-small";
+function buildPanelJs() {
+  const modelMeta = JSON.stringify({
+    entryId: MODEL_ENTRY_ID,
+    displayName: MODEL_DISPLAY_NAME,
+    version: MODEL_VERSION,
+    approximateSizeMb: MODEL_APPROX_SIZE_MB,
+    label: MODEL_LABEL,
+  });
+  return `(() => {
+  const MODEL_META = ${modelMeta};
+  const MODEL_ENTRY_ID = MODEL_META.entryId;
+  const MODEL_LABEL = MODEL_META.label;
+  const SIZE_MB = MODEL_META.approximateSizeMb;
   const token = document.querySelector('meta[name="gray-panel-token"]')?.content || "";
   const badge = document.getElementById("badge");
   const badgeDot = badge.querySelector(".dot");
@@ -116,11 +143,11 @@ const PANEL_JS = `(() => {
       conflict: "Conflict",
       notInstalled: "Not installed",
       installing: (f) => (f ? "Installing (" + f + ")" : "Installing…"),
-      descActive: "Select Gray S0R Small in Settings → Privacy → Local model.",
+      descActive: "Select " + MODEL_LABEL + " in Settings → Privacy → Local model.",
       descDeferred: "Paused while Gray on-device privacy is active.",
-      descInactive: "Download Gray S0R Small (~209 MB, or reuse Gray weights) and register it in Settings → Privacy.",
+      descInactive: "Download " + MODEL_LABEL + " (~" + SIZE_MB + " MB, or reuse Gray weights) and register it in Settings → Privacy.",
       descInstalling: "Downloading weights and verifying integrity…",
-      conflictMsg: "Gray on-device privacy is already active. Remove Gray S0R from Magpie to avoid running two models.",
+      conflictMsg: "Gray on-device privacy is already active. Remove " + MODEL_LABEL + " from Magpie to avoid running two models.",
       install: "Install",
       remove: "Remove",
       working: "Working…",
@@ -132,11 +159,11 @@ const PANEL_JS = `(() => {
       conflict: "冲突",
       notInstalled: "未安装",
       installing: (f) => (f ? "安装中（" + f + "）" : "安装中…"),
-      descActive: "请前往「设置 → 隐私 → 本地模型」下拉框选择 Gray S0R Small。",
+      descActive: "请前往「设置 → 隐私 → 本地模型」下拉框选择 " + MODEL_LABEL + "。",
       descDeferred: "本机 Gray 隐私保护正在运行，已自动暂停 Magpie 侧注册以避免重复脱敏。",
-      descInactive: "下载 Gray S0R Small（约 209 MB，已有 Gray 客户端权重则直接复用）并注册到「设置 → 隐私」下拉框。",
+      descInactive: "下载 " + MODEL_LABEL + "（约 " + SIZE_MB + " MB，已有 Gray 客户端权重则直接复用）并注册到「设置 → 隐私」下拉框。",
       descInstalling: "正在下载权重并校验完整性…",
-      conflictMsg: "本机 Gray 隐私保护已开启。建议从 Magpie 移除 Gray S0R，避免同时运行两个模型。",
+      conflictMsg: "本机 Gray 隐私保护已开启。建议从 Magpie 移除 " + MODEL_LABEL + "，避免同时运行两个模型。",
       install: "安装",
       remove: "移除",
       working: "处理中…",
@@ -172,7 +199,7 @@ const PANEL_JS = `(() => {
       return Promise.reject(new Error("Magpie bridge is only available inside Magpie."));
     }
     return new Promise((resolve, reject) => {
-      const id = "gray-s0r-" + bridgeSeq++;
+      const id = "gray-model-" + bridgeSeq++;
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error("Magpie bridge timed out (" + method + ")"));
@@ -196,11 +223,11 @@ const PANEL_JS = `(() => {
     }
   });
 
-  async function setS0rInMagpie(modelEntry) {
+  async function setModelInMagpie(modelEntry) {
     const cur = await callBridge("options.get", {});
     const next = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
     const list = Array.isArray(next.models) ? next.models.filter((m) => m && typeof m === "object") : [];
-    const others = list.filter((m) => m.id !== S0R_MODEL_ID);
+    const others = list.filter((m) => m.id !== MODEL_ENTRY_ID);
     if (modelEntry) next.models = [...others, modelEntry];
     else if (others.length > 0) next.models = others;
     else delete next.models;
@@ -279,9 +306,9 @@ const PANEL_JS = `(() => {
 
   async function refresh() {
     try {
-      const data = await api("api/s0r");
+      const data = await api("api/model");
       if (!data) return;
-      current = data.s0rPrivacy || null;
+      current = data.modelPrivacy || null;
       render();
       if (current?.state === "installing") schedulePoll();
     } catch (e) {
@@ -321,7 +348,7 @@ const PANEL_JS = `(() => {
   async function syncRegisteredFromMagpie() {
     const opts = await callBridge("options.get", {});
     const models = Array.isArray(opts?.models) ? opts.models : [];
-    const registered = models.some((m) => m && typeof m === "object" && m.id === S0R_MODEL_ID);
+    const registered = models.some((m) => m && typeof m === "object" && m.id === MODEL_ENTRY_ID);
     const localActive = current?.state === "deferred" || current?.state === "conflict";
     current = {
       state: localActive && registered ? "conflict" : registered ? "active" : localActive ? "deferred" : "inactive",
@@ -338,19 +365,19 @@ const PANEL_JS = `(() => {
     try {
       if (mode === "remove") {
         stopPoll();
-        await setS0rInMagpie(null);
+        await setModelInMagpie(null);
         await syncRegisteredFromMagpie();
       } else {
         let res;
         try {
-          res = await api("api/s0r/install", {});
+          res = await api("api/model/install", {});
         } catch (netErr) {
           if (netErr instanceof TypeError && fromUrl) { wakeHost(); return; }
           throw netErr;
         }
         stopPoll();
-        if (!res?.ok || !res.modelEntry) throw new Error("Could not install Gray S0R Small.");
-        await setS0rInMagpie(res.modelEntry);
+        if (!res?.ok || !res.modelEntry) throw new Error("Could not install " + MODEL_LABEL + ".");
+        await setModelInMagpie(res.modelEntry);
         await syncRegisteredFromMagpie();
       }
     } catch (e) {
@@ -368,9 +395,12 @@ const PANEL_JS = `(() => {
   callBridge("hello", {}).then(applyTheme).catch(() => {});
   void refresh();
 })();`;
+}
 
-/** Handles one HTTP request to the loopback S0R panel service. */
-export async function handleS0rPanelRequest(coordinator, req, { token, port }) {
+const PANEL_JS = buildPanelJs();
+
+/** Handles one HTTP request to the loopback local model panel service. */
+export async function handleModelPanelRequest(coordinator, req, { token, port }) {
   const own = `http://127.0.0.1:${port}`;
   const owns = [own, `http://localhost:${port}`];
   const plain = {
@@ -417,13 +447,13 @@ export async function handleS0rPanelRequest(coordinator, req, { token, port }) {
   if (!path.startsWith("/api/")) return answer(404, "Not found.");
   if (req.headers["x-gray-panel"] !== token) return json(403, { errors: ["Open this panel from Magpie."] });
 
-  if (req.method === "GET" && path === "/api/s0r") {
-    if (!coordinator) return json(501, { errors: ["Gray S0R coordinator is not available."] });
+  if (req.method === "GET" && path === "/api/model") {
+    if (!coordinator) return json(501, { errors: [`${MODEL_LABEL} coordinator is not available.`] });
     const state = coordinator.state().state === "installing" ? coordinator.state() : await coordinator.refresh();
-    return json(200, { s0rPrivacy: state });
+    return json(200, { modelPrivacy: state });
   }
-  if (req.method === "POST" && path === "/api/s0r/install") {
-    if (!coordinator) return json(501, { errors: ["Gray S0R coordinator is not available."] });
+  if (req.method === "POST" && path === "/api/model/install") {
+    if (!coordinator) return json(501, { errors: [`${MODEL_LABEL} coordinator is not available.`] });
     let body = {};
     if (req.body && req.body.trim()) {
       try {
@@ -445,8 +475,8 @@ export async function handleS0rPanelRequest(coordinator, req, { token, port }) {
   return json(404, { errors: ["Not found."] });
 }
 
-/** Runs the loopback S0R panel service on 127.0.0.1:`port` (unref'd so it never keeps processes alive). */
-export function startS0rPanelService({ port = DEFAULT_S0R_PANEL_PORT, getCoordinator }) {
+/** Runs the loopback local model panel service on 127.0.0.1:`port` (unref'd so it never keeps processes alive). */
+export function startModelPanelService({ port = DEFAULT_MODEL_PANEL_PORT, getCoordinator }) {
   const token = randomBytes(16).toString("hex");
   let timer = null;
   let stopped = false;
@@ -467,7 +497,7 @@ export function startS0rPanelService({ port = DEFAULT_S0R_PANEL_PORT, getCoordin
       if (res.headersSent) return;
       try {
         const body = Buffer.concat(chunks).toString("utf8");
-        const out = await handleS0rPanelRequest(
+        const out = await handleModelPanelRequest(
           getCoordinator(),
           { method: req.method, url: req.url, headers: req.headers, body },
           { token, port },

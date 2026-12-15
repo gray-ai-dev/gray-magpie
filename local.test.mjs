@@ -1,4 +1,4 @@
-// Gray Local (~/.gray-local): finding the client, and the account's requests going through its
+// Gray Client (~/.gray-client / legacy ~/.gray-local): finding the client, and the account's requests going through its
 // local proxy when it runs. A fake client listens on 127.0.0.1 in a folder of its own; nothing
 // here reads the user's ~/.gray-local.
 
@@ -12,7 +12,7 @@ import { join } from "node:path"
 import zlib, { gzipSync } from "node:zlib"
 
 import { GrayAuthPlugin, _internal } from "./index.mjs"
-import { createLocalFinder, discoverLocalGray, isLoopbackHost, readLocalGrayState, readTomlTopLevelScalars, rewriteLocalUrl } from "./local.mjs"
+import { createLocalFinder, discoverLocalGray, isLoopbackHost, postLocalHeartbeat, readLocalGrayState, readTomlTopLevelScalars, resolveDataDir, rewriteLocalUrl, uiListenerProof } from "./local.mjs"
 import { setup as setupOpencode2 } from "./opencode2.mjs"
 import * as opencodeEntry from "./opencode.mjs"
 
@@ -22,6 +22,8 @@ after(() => rmSync(ROOT, { recursive: true, force: true }))
 // the account's address at Gray is the default one here, and a key only the account's, whatever the shell says
 delete process.env.GRAY_BASE_URL
 delete process.env.GRAY_API_KEY
+delete process.env.GRAY_CLIENT_DATA_DIR
+delete process.env.GRAY_LOCAL_DATA_DIR
 // the plugin's record of the client's ports: a new one for each test, never the user's
 beforeEach(() => {
   process.env.XDG_STATE_HOME = mkdtempSync(join(ROOT, "state-"))
@@ -34,7 +36,7 @@ const ACCOUNT = { type: "api", key: KEY, metadata: { mode: "interactive" } }
 
 const bodyText = async (body) => (body === undefined || body === null ? undefined : new Response(body).text())
 
-// Every request the plugin sends through globalThis.fetch, answered with `{}`. Nothing for Gray Local
+// Every request the plugin sends through globalThis.fetch, answered with `{}`. Nothing for Gray Client
 // goes this way: the client's proxy records its own.
 function stubFetch(t, handler = () => new Response("{}", { headers: { "content-type": "application/json" } })) {
   const calls = []
@@ -79,21 +81,26 @@ async function startServer(t, handler, port = 0) {
   })
   const bound = await listen(server, port)
   t.after(() => close(server))
-  return { port: bound, url: `http://127.0.0.1:${bound}`, received, close: () => close(server) }
+  return { port: bound, url: `http://127.0.0.1:${bound}`, received, server, close: () => close(server) }
 }
 
-// The console page as Gray Local serves it (core/ui/page.ts): its token in a script at its start.
-const consolePage = (uiToken) =>
-  `<!doctype html><html><head><title>Gray</title>\n  <script nonce="bm9uY2Utbm9uY2Utbm9uY2U=">window.__GRAY_UI_TOKEN__=${JSON.stringify(uiToken)};</script>\n  </head><body></body></html>`
+// The console's listener proof as Gray Client answers it (core/ui/server.ts): HMAC of the asker's nonce under its token.
+const isProofRequest = (req) => req.method === "GET" && req.url.startsWith("/api/ui/proof?")
+const proofAnswer = (req, res, uiToken, headers = {}, port = req.socket.localPort) => {
+  const nonce = new URL(req.url, "http://127.0.0.1").searchParams.get("nonce") ?? ""
+  res.writeHead(200, { "content-type": "application/json", ...headers })
+  res.end(JSON.stringify({ proof: uiListenerProof(uiToken, port, nonce) }))
+}
+const pathOf = (url) => url.split("?")[0]
 
-// A Gray Local as the client lays itself out: tokens.json, config.toml and daemon.pid in its data
-// directory; its console serving its page with no credential (or `page`), and with its token
-// /api/overview as Gray Local's does (or `overview`) and, with `routing` (a client with routing,
+// A Gray Client as the client lays itself out: tokens.json, config.toml and daemon.pid in its data
+// directory; its console answering its listener proof with no credential (or `proof`), and with its token
+// /api/overview as Gray Client's does (or `overview`) and, with `routing` (a client with routing,
 // `{ enabled }`), /api/routing/state, which the overview also says in its `routing` unless
 // `overviewSaysRouting` is false (a client from before that field); its proxy recording what it
 // gets and answering with `proxy` (else `{}`). `consoleRequests` holds every request the console got. `portsInConfig: false`: a
 // client started with its ports on the command line, so that only daemon.pid names them.
-async function startFakeLocal(t, { configured = true, overview, page, proxy, tokens, routing = { enabled: true }, overviewSaysRouting = true, upstreamBaseUrl = ORIGIN, portsInConfig = true } = {}) {
+async function startFakeLocal(t, { configured = true, overview, proof, proxy, tokens, routing = { enabled: true }, overviewSaysRouting = true, upstreamBaseUrl = ORIGIN, portsInConfig = true } = {}) {
   const dataDir = mkdtempSync(join(ROOT, "data-"))
   const uiToken = "ui-token-test-123"
   const proxyToken = "local-proxy-token-456"
@@ -109,11 +116,9 @@ async function startFakeLocal(t, { configured = true, overview, page, proxy, tok
   }
   const uiServer = http.createServer((req, res) => {
     consoleRequests.push({ method: req.method, url: req.url, headers: req.headers })
-    if (req.method === "GET" && req.url === "/") {
-      if (page) return page(req, res)
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-      res.end(consolePage(uiToken))
-      return
+    if (isProofRequest(req)) {
+      if (proof) return proof(req, res)
+      return proofAnswer(req, res, uiToken)
     }
     if (req.headers["x-gray-ui-token"] !== uiToken) return json(res, { error: "Invalid UI token" }, 401)
     if (req.url === "/api/overview") {
@@ -143,18 +148,29 @@ async function startFakeLocal(t, { configured = true, overview, page, proxy, tok
   writePid()
 
   let stopped = false
-  // as the client exits: its servers closed, its daemon.pid removed
-  const stop = async () => {
+  // as the client exits: its daemon.pid removed, and nothing answers on its ports. The ports stay bound
+  // until the test ends, each connection closed unanswered: a port closed here can go to the next fake
+  // this test starts, which carries the same tokens, so a probe of this client found that one running
+  // (a 200 where the test asks for a 503, merge queue run 49463227019, 2026-12-15). `freeProxyPort` gives
+  // the proxy port back, for a test that puts another service on it.
+  for (const server of [proxyServer.server, uiServer]) {
+    server.prependListener("connection", (socket) => {
+      if (stopped) socket.destroy()
+    })
+  }
+  const stop = async ({ freeProxyPort = false } = {}) => {
     if (stopped) return
     stopped = true
     rmSync(join(dataDir, "daemon.pid"), { force: true })
-    await Promise.all([proxyServer.close(), close(uiServer)])
+    uiServer.closeAllConnections?.()
+    proxyServer.server.closeAllConnections?.()
+    if (freeProxyPort) await proxyServer.close()
   }
-  t.after(stop)
+  t.after(() => close(uiServer))
   return { dataDir, proxyPort, uiPort, proxyToken, uiToken, received: proxyServer.received, consoleRequests, overviews: () => overviews, connections: () => connections, writePid, stop }
 }
 
-// A client's proxy that forwards each request to `upstream` with its own key, as Gray Local's does:
+// A client's proxy that forwards each request to `upstream` with its own key, as Gray Client's does:
 // the host and the local token replaced, and Magpie's `x-magpie-*` headers taken off when
 // `dropsMagpie` (routing on) and sent on as they came when not (a released 0.1.0).
 const relayTo = (upstream, { dropsMagpie }) => (req, res, record) => {
@@ -175,7 +191,7 @@ const relayTo = (upstream, { dropsMagpie }) => (req, res, record) => {
 
 // The plugin as Magpie loads it, with its switches, and the fetch of a signed-in account.
 async function accountFetch(local, { live = {}, options = {}, account = ACCOUNT, provider } = {}) {
-  const hooks = await GrayAuthPlugin({ magpie: { options: () => ({ ...live }) } }, { localDataDir: local.dataDir, ...options })
+  const hooks = await GrayAuthPlugin({ magpie: { options: () => ({ ...live }) } }, { localDataDir: local.dataDir, heartbeat: false, ...options })
   const loaded = await hooks.auth.loader(async () => account, provider)
   return { hooks, fetch: loaded.fetch }
 }
@@ -281,7 +297,7 @@ test("discoverLocalGray finds a running client over loopback without globalThis.
   assert.equal(stopped.installed, true)
 })
 
-test("the probe takes only Gray Local's own answer: HTML, another token, a proxy not listening, or another service's 404 is a client not running", async (t) => {
+test("the probe takes only Gray Client's own answer: HTML, another token, a proxy not listening, or another service's 404 is a client not running", async (t) => {
   const json = (res, body, status = 200) => {
     res.writeHead(status, { "content-type": "application/json" })
     res.end(JSON.stringify(body))
@@ -305,10 +321,10 @@ test("the probe takes only Gray Local's own answer: HTML, another token, a proxy
     const local = await startFakeLocal(t, { overview, proxy: (_req, res) => json(res, { error: "not found" }, 404) })
     assert.equal((await discoverLocalGray({ dataDir: local.dataDir })).running, false, name)
 
-    // Gray Local used when it runs: straight to Gray, as when it does not run
+    // Gray Client used when it runs: straight to Gray, as when it does not run
     const used = await accountFetch(local)
     await used.fetch(`${ORIGIN}/v1/chat/completions`, post())
-    // Gray Local required: refused, nothing sent
+    // Gray Client required: refused, nothing sent
     const required = await accountFetch(local, { live: { strict_local: true } })
     assert.match(await refusal(await required.fetch(`${ORIGIN}/v1/chat/completions`, post())), /is not running\.$/)
     assert.equal(local.received.length, 0, name)
@@ -317,51 +333,50 @@ test("the probe takes only Gray Local's own answer: HTML, another token, a proxy
   for (const call of calls) assert.equal(call.url, `${ORIGIN}/v1/chat/completions`)
 })
 
-test("the console token goes only to a console whose page, asked with no credential, carries the token on disk; another app on its port gets none", async (t) => {
-  const pages = {
+test("the console token goes only to a console that, asked with no credential, proves it holds the token on disk; another app on its port gets none", async (t) => {
+  const proofs = {
     "another app": (_req, res) => {
       res.writeHead(200, { "content-type": "text/html" })
       res.end("<!doctype html><title>Some app</title>")
     },
-    "another token": (_req, res) => {
-      res.writeHead(200, { "content-type": "text/html" })
-      res.end(consolePage("someone-elses-token"))
-    },
+    "another token": (req, res) => proofAnswer(req, res, "someone-elses-token"),
+    // The real console's answer relayed from another port: right token, wrong port.
+    "a relayed answer": (req, res) => proofAnswer(req, res, "ui-token-test-123", {}, req.socket.localPort + 1),
     "a 404": (_req, res) => {
       res.writeHead(404)
       res.end()
     },
   }
   const calls = stubFetch(t)
-  for (const [name, page] of Object.entries(pages)) {
-    const local = await startFakeLocal(t, { page })
+  for (const [name, proof] of Object.entries(proofs)) {
+    const local = await startFakeLocal(t, { proof })
     assert.equal((await discoverLocalGray({ dataDir: local.dataDir })).running, false, name)
     const required = await accountFetch(local, { live: { strict_local: true } })
     assert.match(await refusal(await required.fetch(`${ORIGIN}/v1/chat/completions`, post())), /is not running\.$/)
-    assert.deepEqual(local.consoleRequests.map((r) => r.url), ["/", "/"], name)
+    assert.deepEqual(local.consoleRequests.map((r) => pathOf(r.url)), ["/api/ui/proof", "/api/ui/proof"], name)
     for (const r of local.consoleRequests) assert.equal(r.headers["x-gray-ui-token"], undefined, name)
     assert.equal(local.received.length, 0, name)
   }
   assert.equal(calls.length, 0)
 
-  // Gray Local's own page: then, and only then, the token reads its status, and its routing state
+  // Gray Client's own proof: then, and only then, the token reads its status, and its routing state
   // when its overview does not say whether its routing is on
   const local = await startFakeLocal(t)
   assert.equal((await discoverLocalGray({ dataDir: local.dataDir })).running, true)
-  assert.deepEqual(local.consoleRequests.map((r) => [r.url, r.headers["x-gray-ui-token"] ?? null]), [
-    ["/", null],
+  assert.deepEqual(local.consoleRequests.map((r) => [pathOf(r.url), r.headers["x-gray-ui-token"] ?? null]), [
+    ["/api/ui/proof", null],
     ["/api/overview", local.uiToken],
   ])
   const older = await startFakeLocal(t, { overviewSaysRouting: false })
   assert.equal((await discoverLocalGray({ dataDir: older.dataDir })).running, true)
-  assert.deepEqual(older.consoleRequests.map((r) => [r.url, r.headers["x-gray-ui-token"] ?? null]), [
-    ["/", null],
+  assert.deepEqual(older.consoleRequests.map((r) => [pathOf(r.url), r.headers["x-gray-ui-token"] ?? null]), [
+    ["/api/ui/proof", null],
     ["/api/overview", older.uiToken],
     ["/api/routing/state", older.uiToken],
   ])
 })
 
-test("the console token goes only on the connection the page was read on: one connection a probe, and none after the console closes it", async (t) => {
+test("the console token goes only on the connection the proof was read on: one connection a probe, and none after the console closes it", async (t) => {
   for (const [options, requests] of [[{}, 2], [{ overviewSaysRouting: false }, 3]]) {
     const local = await startFakeLocal(t, options)
     assert.equal((await discoverLocalGray({ dataDir: local.dataDir })).running, true)
@@ -369,15 +384,12 @@ test("the console token goes only on the connection the page was read on: one co
     assert.equal(local.consoleRequests.length, requests)
   }
 
-  // a console that closes the page's connection: whatever answers next may not be Gray Local
+  // a console that closes the proof's connection: whatever answers next may not be Gray Client
   const closing = await startFakeLocal(t, {
-    page: (_req, res) => {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8", connection: "close" })
-      res.end(consolePage(closing.uiToken))
-    },
+    proof: (req, res) => proofAnswer(req, res, closing.uiToken, { connection: "close" }),
   })
   assert.equal((await discoverLocalGray({ dataDir: closing.dataDir })).running, false)
-  assert.deepEqual(closing.consoleRequests.map((r) => [r.url, r.headers["x-gray-ui-token"] ?? null]), [["/", null]])
+  assert.deepEqual(closing.consoleRequests.map((r) => [pathOf(r.url), r.headers["x-gray-ui-token"] ?? null]), [["/api/ui/proof", null]])
   assert.equal(closing.connections(), 1)
 })
 
@@ -539,7 +551,7 @@ test("each caller's abort ends its own wait for the client; the probe it shares 
 test("a running client takes the account's requests over loopback, not globalThis.fetch: its address, its token in the header each path takes, Magpie's session headers, the body as it was; the key goes nowhere", async (t) => {
   const local = await startFakeLocal(t)
   const calls = stubFetch(t, () => {
-    throw new Error("globalThis.fetch is not for Gray Local")
+    throw new Error("globalThis.fetch is not for Gray Client")
   })
   const { fetch } = await accountFetch(local)
 
@@ -676,7 +688,7 @@ test("Magpie's own headers never reach Gray through either client: a released on
   assert.equal(calls.length, 0)
 })
 
-test("a stored sign-in the plugin cannot read: with Gray Local required nothing leaves, whichever transport the host would pick; else the request goes as the host made it", async (t) => {
+test("a stored sign-in the plugin cannot read: with Gray Client required nothing leaves, whichever transport the host would pick; else the request goes as the host made it", async (t) => {
   const local = await startFakeLocal(t)
   const calls = stubFetch(t)
   for (const account of [{ type: "api", key: "sk-not-gray" }, { type: "api", key: "gray_key_ with space" }, { type: "oauth", access: "" }, null]) {
@@ -825,11 +837,11 @@ test("an account set to a gateway goes through the client only when the client f
     [`${staging}/v1/messages`, null],
   ])
   assert.equal(calls[1].headers.get("x-api-key"), KEY)
-  const why = `Gray Local forwards to ${ORIGIN}, while this account is set to ${staging}: its requests go straight to ${staging}, not through Gray Local.`
+  const why = `The Gray app forwards to ${ORIGIN}, while this account is set to ${staging}: its requests go straight to ${staging}, not through the Gray app.`
   assert.deepEqual(notices, [["log", "warn", why], ["toast", "warning", why]])
 
   const required = await load({ strict_local: true })
-  assert.equal(await refusal(await required(`${staging}/v1/chat/completions`, post())), `Nothing was sent. Gray Local is required, and Gray Local forwards to ${ORIGIN}, while this account is set to ${staging}.`)
+  assert.equal(await refusal(await required(`${staging}/v1/chat/completions`, post())), `Nothing was sent. The Gray app is required, and the Gray app forwards to ${ORIGIN}, while this account is set to ${staging}.`)
   assert.equal(calls.length, 2)
   assert.equal(local.received.length, 0)
 
@@ -865,19 +877,19 @@ test("an account set to a gateway goes through the client only when the client f
   const refused = await refusal(await (await load({ strict_local: true }, pathed.dataDir, secret))(`${secret}/v1/chat/completions`, post()))
   // nor in a refusal of a request aimed elsewhere
   const aimedElsewhere = await refusal(await (await load({ strict_local: true }, pathed.dataDir, secret))("https://other.example/v1/chat/completions", post()))
-  assert.equal(aimedElsewhere, "Nothing was sent. Gray Local is required, and it forwards to https://gw.example only; this request is aimed at https://other.example.")
+  assert.equal(aimedElsewhere, "Nothing was sent. The Gray app is required, and it forwards to https://gw.example only; this request is aimed at https://other.example.")
   for (const message of [...notices.map((n) => n[2]), refused]) {
     assert.equal(message.includes("tok-SECRET"), false, message)
     assert.match(message, /another path on https:\/\/gw\.example/)
   }
 })
 
-test("with Gray Local required, an address that cannot be parsed is named by a fixed text, never echoed", async (t) => {
+test("with the Gray app required, an address that cannot be parsed is named by a fixed text, never echoed", async (t) => {
   const local = await startFakeLocal(t)
   const calls = stubFetch(t)
   const { fetch } = await accountFetch(local, { live: { strict_local: true } })
   const message = await refusal(await fetch("/v1/chat/completions?api_key=secret-in-query", post()))
-  assert.equal(message, `Nothing was sent. Gray Local is required, and it forwards to ${ORIGIN} only; this request is aimed at an address that cannot be parsed.`)
+  assert.equal(message, `Nothing was sent. The Gray app is required, and it forwards to ${ORIGIN} only; this request is aimed at an address that cannot be parsed.`)
   assert.equal(calls.length, 0)
 })
 
@@ -890,23 +902,19 @@ test("the plugin adds no routing header of its own, through the client or straig
   const { hooks, fetch } = await accountFetch(local, { live, options })
   assert.equal(hooks["chat.headers"], undefined)
 
-  const own = { "x-gray-routing": '{"allow_fallbacks":true,"verifiable":true}', "x-gray-routing-params": '{"max_price_multiple":1.5,"mode":"interactive"}' }
+  const own = { "x-gray-routing": '{"allow_fallbacks":true,"max_price_multiple":1.5,"mode":"interactive","verifiable":true}' }
   await fetch(`${ORIGIN}/v1/messages`, post("{}"))
   await fetch(`${ORIGIN}/v1/messages`, post("{}", own))
 
   assert.equal(local.received[0].headers["x-gray-routing"], undefined)
-  assert.equal(local.received[0].headers["x-gray-routing-params"], undefined)
   assert.equal(local.received[1].headers["x-gray-routing"], own["x-gray-routing"])
-  assert.equal(local.received[1].headers["x-gray-routing-params"], own["x-gray-routing-params"])
 
   // straight to Gray, the key's own defaults apply, or the request's own header
   const off = await accountFetch(local, { live, options: { ...options, preferLocal: false } })
   await off.fetch(`${ORIGIN}/v1/messages`, post("{}"))
   await off.fetch(`${ORIGIN}/v1/messages`, post("{}", own))
   assert.equal(calls[0].headers.get("x-gray-routing"), null)
-  assert.equal(calls[0].headers.get("x-gray-routing-params"), null)
   assert.equal(calls[1].headers.get("x-gray-routing"), own["x-gray-routing"])
-  assert.equal(calls[1].headers.get("x-gray-routing-params"), own["x-gray-routing-params"])
 })
 
 test("a Request sent to another address keeps working as Fetch takes it: keepalive with a text body, and init's fields over the Request's", async (t) => {
@@ -979,7 +987,7 @@ test("a client that is not running, or has no Gray key, leaves the plugin as bef
   assert.equal(keyless.received.length, 0)
 })
 
-test("with Gray Local required, a client that can't take the request refuses it and sends nothing; the reason names no token", async (t) => {
+test("with the Gray app required, a client that can't take the request refuses it and sends nothing; the reason names no token", async (t) => {
   const stopped = await startFakeLocal(t)
   await stopped.stop()
   const keyless = await startFakeLocal(t, { configured: false })
@@ -988,15 +996,15 @@ test("with Gray Local required, a client that can't take the request refuses it 
   for (const [local, reason] of [[stopped, "is not running"], [keyless, "has no Gray API key configured"]]) {
     const { fetch } = await accountFetch(local, { live: { strict_local: true } })
     const message = await refusal(await fetch(`${ORIGIN}/v1/messages`, post("{}")))
-    assert.match(message, new RegExp(`^Nothing was sent\\. Gray Local \\(http://127\\.0\\.0\\.1:\\d+\\) ${reason}\\.$`))
+    assert.match(message, new RegExp(`^Nothing was sent\\. The Gray app \\(http://127\\.0\\.0\\.1:\\d+\\) ${reason}\\.$`))
   }
   const { fetch } = await accountFetch({ dataDir: join(ROOT, "never-installed") }, { options: { strictLocal: true } })
-  assert.equal(await refusal(await fetch(`${ORIGIN}/v1/messages`, post("{}"))), "Nothing was sent. Gray Local is not installed.")
+  assert.equal(await refusal(await fetch(`${ORIGIN}/v1/messages`, post("{}"))), "Nothing was sent. The Gray app is not installed.")
   assert.equal(calls.length, 0)
   assert.equal(keyless.received.length, 0)
 })
 
-test("with Gray Local required, a request a model aims at any other address is refused and nothing is sent, the client running or not", async (t) => {
+test("with the Gray app required, a request a model aims at any other address is refused and nothing is sent, the client running or not", async (t) => {
   const local = await startFakeLocal(t)
   const calls = stubFetch(t)
   const { fetch } = await accountFetch(local, { live: { strict_local: true } })
@@ -1006,7 +1014,7 @@ test("with Gray Local required, a request a model aims at any other address is r
     "http://127.0.0.1:8787/v1/chat/completions",
   ]) {
     const message = await refusal(await fetch(url, post()))
-    assert.equal(message, `Nothing was sent. Gray Local is required, and it forwards to ${ORIGIN} only; this request is aimed at ${new URL(url).origin}.`)
+    assert.equal(message, `Nothing was sent. The Gray app is required, and it forwards to ${ORIGIN} only; this request is aimed at ${new URL(url).origin}.`)
     await refusal(await fetch(new Request(url, post())))
   }
   assert.equal(calls.length, 0)
@@ -1014,7 +1022,7 @@ test("with Gray Local required, a request a model aims at any other address is r
   assert.equal(local.overviews(), 0)
 })
 
-test("Gray Local switched off goes straight to Gray without asking it; when it is not required, a request to another address goes there as before", async (t) => {
+test("Gray Client switched off goes straight to Gray without asking it; when it is not required, a request to another address goes there as before", async (t) => {
   const local = await startFakeLocal(t)
   const calls = stubFetch(t)
 
@@ -1038,14 +1046,14 @@ test("Gray Local switched off goes straight to Gray without asking it; when it i
   assert.equal(local.received.length, 0)
 })
 
-test("an account aimed at Gray Local's own address never sends it the key: through the client with its token, else refused; the key is checked and the models read at Gray", async (t) => {
+test("an account aimed at Gray Client's own address never sends it the key: through the client with its token, else refused; the key is checked and the models read at Gray", async (t) => {
   const running = await startFakeLocal(t)
   const keyless = await startFakeLocal(t, { configured: false })
   const tokenless = await startFakeLocal(t, { tokens: { uiAuthToken: "ui-token-test-123" } })
   const stopped = await startFakeLocal(t)
   await stopped.stop()
   const calls = stubFetch(t)
-  // as Gray Local's wiring writes a provider's baseURL
+  // as a local client's wiring writes a provider's baseURL
   const providerOf = (local) => ({ options: { baseURL: `http://127.0.0.1:${local.proxyPort}/v1` } })
 
   for (const live of [{}, { prefer_local: false }]) {
@@ -1074,7 +1082,7 @@ test("an account aimed at Gray Local's own address never sends it the key: throu
   assert.equal(keyless.received.length + tokenless.received.length, 0)
 })
 
-test("resolveRemoteOrigin: the account's origin unless it is one of Gray Local's addresses, then the next one set that is not, else Gray's", async (t) => {
+test("resolveRemoteOrigin: the account's origin unless it is one of Gray Client's addresses, then the next one set that is not, else Gray's", async (t) => {
   const local = await startFakeLocal(t)
   const finder = createLocalFinder({ dataDir: local.dataDir })
   const { resolveRemoteOrigin } = _internal
@@ -1117,7 +1125,7 @@ test("a port the client was found on stays its own after it exits, after a reloa
   // started with its ports on the command line: only daemon.pid names them, and it goes when the client exits
   const local = await startFakeLocal(t, { portsInConfig: false })
   const calls = stubFetch(t)
-  // as Gray Local's wiring writes a provider's baseURL
+  // as a local client's wiring writes a provider's baseURL
   const provider = { options: { baseURL: `http://127.0.0.1:${local.proxyPort}/v1` } }
   const first = await accountFetch(local, { provider })
   assert.equal((await first.fetch(`http://[::ffff:127.0.0.1]:${local.proxyPort}/v1/chat/completions`, post())).status, 200)
@@ -1125,7 +1133,7 @@ test("a port the client was found on stays its own after it exits, after a reloa
   assert.equal(local.received.length, 2)
   for (const r of local.received) assert.equal(r.headers.authorization, `Bearer ${local.proxyToken}`)
 
-  await local.stop()
+  await local.stop({ freeProxyPort: true })
   // another service takes the port the client had
   let impostor = null
   try {
@@ -1252,7 +1260,7 @@ test("the probe and the requests through the client take a direct connection eve
     // the control: Node's own agent does go through the environment proxy
     await new Promise((resolve) => http.get("http://127.0.0.1:${local.proxyPort}/control", (res) => res.resume().on("end", resolve)).on("error", resolve))
     const found = await discoverLocalGray({ dataDir })
-    globalThis.fetch = async () => { throw new Error("globalThis.fetch is not for Gray Local") }
+    globalThis.fetch = async () => { throw new Error("globalThis.fetch is not for Gray Client") }
     const hooks = await GrayAuthPlugin({}, { localDataDir: dataDir })
     const loaded = await hooks.auth.loader(async () => ({ type: "api", key: ${JSON.stringify(KEY)} }))
     const res = await loaded.fetch("${ORIGIN}/v1/chat/completions", { method: "POST", body: "{}", headers: { "x-magpie-session": "s-1" } })
@@ -1299,7 +1307,7 @@ test("a request the client did not take makes the next one ask it again", async 
   assert.equal(local.overviews(), 2)
 })
 
-test("localSwitches: the plugin's options first, then Magpie's switches; Gray Local used by default and required only when asked", () => {
+test("localSwitches: the plugin's options first, then Magpie's switches; Gray Client used by default and required only when asked", () => {
   assert.deepEqual(_internal.localSwitches({}, {}), { preferLocal: true, strictLocal: false })
   assert.deepEqual(_internal.localSwitches({}, { prefer_local: false, strict_local: true }), { preferLocal: false, strictLocal: true })
   assert.deepEqual(_internal.localSwitches({ preferLocal: true, strict_local: false }, { prefer_local: false, strict_local: true }), { preferLocal: true, strictLocal: false })
@@ -1374,7 +1382,7 @@ test("a Local Client account's requests go only through the client, with its tok
     throw new Error("globalThis.fetch is not for a Local Client account")
   })
   await withEnvVars({ GRAY_API_KEY: KEY }, async () => {
-    // the switches decide nothing for an account with no key: Gray Local off still goes through it
+    // the switches decide nothing for an account with no key: Gray Client off still goes through it
     for (const live of [{}, { prefer_local: false }, { strict_local: true }]) {
       const hooks = await GrayAuthPlugin({ magpie: { options: () => live } }, { localDataDir: local.dataDir })
       const loaded = await hooks.auth.loader(async () => LOCAL_ACCOUNT)
@@ -1460,7 +1468,7 @@ test("a Local Client account set to the client's own address, or to another Gray
   // a client that forwards to the gateway the account is set to
   const local = await startFakeLocal(t, { upstreamBaseUrl: "https://staging.gray.example" })
   const calls = stubFetch(t)
-  // as Gray Local's wiring writes a provider's baseURL
+  // as a local client's wiring writes a provider's baseURL
   const plain = await GrayAuthPlugin({}, { localDataDir: local.dataDir })
   const viaProvider = await plain.auth.loader(async () => LOCAL_ACCOUNT, { options: { baseURL: `http://127.0.0.1:${local.proxyPort}/v1` } })
   assert.equal(viaProvider.baseURL, `http://127.0.0.1:${local.proxyPort}/v1`)
@@ -1623,7 +1631,7 @@ const STAGING = "https://staging.gray.example"
 test("a Local Client account set to a gateway the client does not forward to is refused everywhere: requests, models, balance and sign-in; with none set any client serves", async (t) => {
   const local = await startFakeLocal(t, { upstreamBaseUrl: ORIGIN })
   const calls = stubFetch(t)
-  const elsewhere = `Gray Local forwards to ${ORIGIN}, while this account is set to ${STAGING}.`
+  const elsewhere = `The Gray app forwards to ${ORIGIN}, while this account is set to ${STAGING}.`
   const hooks = await GrayAuthPlugin({}, { localDataDir: local.dataDir, origin: STAGING })
   const { fetch } = await hooks.auth.loader(async () => LOCAL_ACCOUNT)
   assert.equal(await refusal(await fetch(`${STAGING}/v1/chat/completions`, post())), `Nothing was sent. ${elsewhere}`)
@@ -1825,7 +1833,7 @@ test("a pinned Local Client account refuses even a loopback request to the Gray 
   const hooks = await GrayAuthPlugin({}, { localDataDir: prodLocal.dataDir, origin: staging })
   const { fetch } = await hooks.auth.loader(async () => LOCAL_ACCOUNT)
   const message = await refusal(await fetch(`http://127.0.0.1:${prodLocal.proxyPort}/v1/chat/completions`, post()))
-  assert.equal(message, `Nothing was sent. Gray Local forwards to ${ORIGIN}, while this account is set to ${staging}.`)
+  assert.equal(message, `Nothing was sent. The Gray app forwards to ${ORIGIN}, while this account is set to ${staging}.`)
   assert.equal(prodLocal.received.length, 0)
   assert.equal(calls.length, 0)
 })
@@ -1868,10 +1876,10 @@ test("a Local Client account with no configured gateway follows the Gray app's c
   await hooks.config(cfg)
   const replacedSignIn = await hooks.auth.methods[1].authorize()
   assert.equal(replacedSignIn.type, "failed")
-  assert.equal(replacedSignIn.error, `Gray Local forwards to ${staging}, while this account is set to ${ORIGIN}.`)
+  assert.equal(replacedSignIn.error, `The Gray app forwards to ${staging}, while this account is set to ${ORIGIN}.`)
   const { fetch: replacedFetch } = await hooks.auth.loader(async () => LOCAL_ACCOUNT, cfg.provider.gray)
   const replacedDenied = await refusal(await replacedFetch(`${ORIGIN}/v1/chat/completions`, post()))
-  assert.equal(replacedDenied, `Nothing was sent. Gray Local forwards to ${staging}, while this account is set to ${ORIGIN}.`)
+  assert.equal(replacedDenied, `Nothing was sent. The Gray app forwards to ${staging}, while this account is set to ${ORIGIN}.`)
 
   // whereas if the user already configured provider.api before config(), that explicit gateway IS pinned
   // across sign-in as well as loader/models/usage
@@ -1880,10 +1888,10 @@ test("a Local Client account with no configured gateway follows the Gray app's c
   await explicitHooks.config(explicitCfg)
   const signInDenied = await explicitHooks.auth.methods[1].authorize()
   assert.equal(signInDenied.type, "failed")
-  assert.equal(signInDenied.error, `Gray Local forwards to ${staging}, while this account is set to ${ORIGIN}.`)
+  assert.equal(signInDenied.error, `The Gray app forwards to ${staging}, while this account is set to ${ORIGIN}.`)
   const { fetch: pinnedFetch } = await explicitHooks.auth.loader(async () => LOCAL_ACCOUNT, explicitCfg.provider.gray)
   const denied = await refusal(await pinnedFetch(`${ORIGIN}/v1/chat/completions`, post()))
-  assert.equal(denied, `Nothing was sent. Gray Local forwards to ${staging}, while this account is set to ${ORIGIN}.`)
+  assert.equal(denied, `Nothing was sent. The Gray app forwards to ${staging}, while this account is set to ${ORIGIN}.`)
   assert.equal(calls.length, 0)
 })
 
@@ -2046,7 +2054,6 @@ const HARNESS_HEADER_NAMES = [
   "x-deepseek-harness-user-id",
   "x-goog-api-client",
   "x-gray-routing",
-  "x-gray-routing-params",
   "x-grok-client-identifier",
   "x-grok-client-mode",
   "x-grok-client-version",
@@ -2311,4 +2318,184 @@ test("a request to a model's own address goes as the host made it: a Request fol
       ["POST", "/v1/moved?label=a%20b", SENT_BODY],
     ],
   )
+})
+
+test("postLocalHeartbeat verifies the console's proof on the same connection before sending X-Gray-UI-Token and never leaks token to an imposter", async (t) => {
+  const uiToken = "ui-heartbeat-secret-token"
+  const received = []
+  let connections = 0
+  const genuine = http.createServer((req, res) => {
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8")
+      received.push({ method: req.method, url: req.url, headers: { ...req.headers }, body })
+      if (isProofRequest(req)) return proofAnswer(req, res, uiToken)
+      if (req.method === "POST" && req.url === "/api/integrations/magpie/heartbeat") {
+        if (req.headers["x-gray-ui-token"] !== uiToken) {
+          res.writeHead(401)
+          return res.end()
+        }
+        res.writeHead(200, { "content-type": "application/json" })
+        return res.end(JSON.stringify({ magpie: JSON.parse(body) }))
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  genuine.on("connection", () => { connections += 1 })
+  await new Promise((resolve) => genuine.listen(0, "127.0.0.1", resolve))
+  t.after(() => genuine.close())
+  const genuinePort = genuine.address().port
+
+  const dir = mkdtempSync(join(ROOT, "hb-genuine-"))
+  writeFileSync(join(dir, "tokens.json"), JSON.stringify({ localProxyToken: "proxy-tok", uiAuthToken: uiToken }))
+  writeFileSync(join(dir, "config.toml"), `ui_port = ${genuinePort}\n`)
+
+  const ok = await postLocalHeartbeat(
+    { pluginVersion: "0.1.4", signedIn: true, authMode: "local", unmaskedVerified: true },
+    { dataDir: dir },
+  )
+  assert.equal(ok, true)
+  assert.equal(connections, 1, "the proof and POST heartbeat must reuse one keep-alive TCP socket")
+  assert.equal(received.length, 2)
+  assert.equal(pathOf(received[0].url), "/api/ui/proof")
+  assert.equal(received[0].headers["x-gray-ui-token"], undefined, "the proof request must never send X-Gray-UI-Token")
+  assert.equal(received[1].method, "POST")
+  assert.equal(received[1].url, "/api/integrations/magpie/heartbeat")
+  assert.equal(received[1].headers["x-gray-ui-token"], uiToken)
+  assert.deepEqual(JSON.parse(received[1].body), {
+    pluginVersion: "0.1.4",
+    signedIn: true,
+    authMode: "local",
+    unmaskedVerified: true,
+  })
+
+  // Imposter without a matching proof must NEVER receive X-Gray-UI-Token.
+  const imposterSeen = []
+  const imposter = http.createServer((req, res) => {
+    imposterSeen.push({ method: req.method, url: req.url, token: req.headers["x-gray-ui-token"] })
+    res.writeHead(200, { "content-type": "text/html" })
+    res.end("<html>not gray</html>")
+  })
+  await new Promise((resolve) => imposter.listen(0, "127.0.0.1", resolve))
+  t.after(() => imposter.close())
+  writeFileSync(join(dir, "config.toml"), `ui_port = ${imposter.address().port}\n`)
+  assert.equal(await postLocalHeartbeat({ signedIn: false }, { dataDir: dir }), false)
+  assert.equal(imposterSeen.length, 1)
+  assert.equal(imposterSeen[0].token, undefined)
+
+  // Server that closes the connection after the proof must NOT receive a second-connection POST.
+  const closerSeen = []
+  const closer = http.createServer((req, res) => {
+    closerSeen.push({ method: req.method, url: req.url, token: req.headers["x-gray-ui-token"] })
+    proofAnswer(req, res, uiToken, { connection: "close" })
+  })
+  await new Promise((resolve) => closer.listen(0, "127.0.0.1", resolve))
+  t.after(() => closer.close())
+  writeFileSync(join(dir, "config.toml"), `ui_port = ${closer.address().port}\n`)
+  assert.equal(await postLocalHeartbeat({ signedIn: false }, { dataDir: dir }), false)
+  assert.equal(closerSeen.length, 1)
+  assert.equal(closerSeen[0].token, undefined)
+
+  // Missing dataDir returns false cleanly without throwing.
+  assert.equal(await postLocalHeartbeat({ signedIn: false }, { dataDir: join(ROOT, "does-not-exist") }), false)
+})
+
+test("sendThroughLocal reports clean requests as unmaskedVerified and Magpie placeholders as doubleMaskingDetected via heartbeat", async (t) => {
+  const local = await startFakeLocal(t)
+  const pushed = []
+  const hooks = await GrayAuthPlugin(
+    { magpie: { options: () => ({}) } },
+    {
+      localDataDir: local.dataDir,
+      modelPort: 0,
+      heartbeatIntervalMs: 0,
+      heartbeatPush: async (payload) => {
+        pushed.push(payload)
+        return true
+      },
+    },
+  )
+  const loaded = await hooks.auth.loader(async () => ({
+    type: "api",
+    key: _internal.LOCAL_SENTINEL_KEY,
+    metadata: { mode: "local" },
+  }))
+  await new Promise((r) => setImmediate(r))
+
+  // Clean request -> unmaskedVerified: true (only pushed once across repeated clean requests).
+  const cleanRes1 = await loaded.fetch(`${ORIGIN}/v1/chat/completions`, post('{"messages":[{"role":"user","content":"hello"}]}'))
+  assert.equal(cleanRes1.status, 200)
+  await new Promise((r) => setImmediate(r))
+  const afterCleanCount = pushed.length
+  const lastClean = pushed[pushed.length - 1]
+  assert.equal(lastClean.signedIn, true)
+  assert.equal(lastClean.authMode, "local")
+  assert.equal(lastClean.unmaskedVerified, true)
+  assert.equal(lastClean.doubleMaskingDetected, false)
+
+  // Second clean request does not spam another heartbeat.
+  const cleanRes2 = await loaded.fetch(`${ORIGIN}/v1/chat/completions`, post('{"messages":[{"role":"user","content":"second"}]}'))
+  assert.equal(cleanRes2.status, 200)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(pushed.length, afterCleanCount)
+
+  // Double-masked request via Request object (not just string init.body) flips to doubleMaskingDetected: true.
+  const doubleReq = new Request(`${ORIGIN}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: '{"messages":[{"role":"user","content":"use {{API_KEY_abcd2345}}"}]}',
+  })
+  const doubleRes = await loaded.fetch(doubleReq)
+  assert.equal(doubleRes.status, 200)
+  await new Promise((r) => setImmediate(r))
+  const afterDoubleCount = pushed.length
+  const lastDouble = pushed[pushed.length - 1]
+  assert.equal(lastDouble.doubleMaskingDetected, true)
+  assert.equal(lastDouble.unmaskedVerified, false)
+
+  // Subsequent secret-free request must NOT clear the active doubleMaskingDetected warning.
+  const cleanAfterDouble = await loaded.fetch(`${ORIGIN}/v1/chat/completions`, post('{"messages":[{"role":"user","content":"hello again"}]}'))
+  assert.equal(cleanAfterDouble.status, 200)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(pushed.length, afterDoubleCount)
+})
+
+test("resolveDataDir preserves legacy ~/.gray-local only when ~/.gray-client is absent", () => {
+  const root = mkdtempSync(join(tmpdir(), "gray-magpie-datadir-"))
+  try {
+    const legacyOnlyHome = join(root, "legacy-only")
+    mkdirSync(join(legacyOnlyHome, ".gray-local"), { recursive: true })
+    assert.equal(resolveDataDir(undefined, { env: {}, home: legacyOnlyHome }), join(legacyOnlyHome, ".gray-local"))
+
+    const bothHome = join(root, "both")
+    mkdirSync(join(bothHome, ".gray-local"), { recursive: true })
+    mkdirSync(join(bothHome, ".gray-client"), { recursive: true })
+    assert.equal(resolveDataDir(undefined, { env: {}, home: bothHome }), join(bothHome, ".gray-client"))
+
+    const emptyHome = join(root, "empty")
+    mkdirSync(emptyHome, { recursive: true })
+    assert.equal(resolveDataDir(undefined, { env: {}, home: emptyHome }), join(emptyHome, ".gray-client"))
+
+    // Explicit env overrides follow GRAY_CLIENT_DATA_DIR > GRAY_LOCAL_DATA_DIR > default fallback.
+    assert.equal(
+      resolveDataDir(undefined, { env: { GRAY_LOCAL_DATA_DIR: "~/custom-legacy" }, home: emptyHome }),
+      join(emptyHome, "custom-legacy"),
+    )
+    assert.equal(
+      resolveDataDir(undefined, {
+        env: { GRAY_CLIENT_DATA_DIR: "~/custom-client", GRAY_LOCAL_DATA_DIR: "~/custom-legacy" },
+        home: emptyHome,
+      }),
+      join(emptyHome, "custom-client"),
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("uiListenerProof matches Gray Client's value for a fixed vector", () => {
+  // The same vector is pinned in gray-client src/core/ui/ui.test.ts, so the two sides cannot drift apart.
+  assert.equal(uiListenerProof("vector-token", 8785, "vector-nonce-0123456789abcdef"), "ISeVB6tOW-MLoCuEBYlY6i1PmrMEqXMWtU4BuIEZI14")
 })

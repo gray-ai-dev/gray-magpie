@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Magpie `magpie.privacyModels` helper speaking pf-serve's stdin/stdout protocol:
 //
-//   node src/s0r-serve.mjs <weights-dir-or-model.onnx>
+//   node src/model-serve.mjs <weights-dir-or-model.onnx>
 //
 // Startup: prints one JSON line to stdout:
 //   {"device":"cpu","gpu":false,"ms":<loadMs>}
@@ -16,7 +16,7 @@
 
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createS0rScanner, loadOrtRuntime, resolveWeightsFiles } from "./s0r-scanner.mjs";
+import { createModelScanner, loadOrtRuntime, resolveWeightsFiles } from "./model-scanner.mjs";
 
 function writeHello(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -154,7 +154,7 @@ export function encodeErrorReply(message) {
 async function main() {
   const weightsArg = process.argv[2];
   if (!weightsArg) {
-    writeHello({ error: "usage: s0r-serve.mjs <weights-dir-or-model.onnx>" });
+    writeHello({ error: "usage: model-serve.mjs <weights-dir-or-model.onnx>" });
     process.exit(2);
   }
 
@@ -163,8 +163,8 @@ async function main() {
   try {
     const files = resolveWeightsFiles(weightsArg);
     const ort = loadOrtRuntime();
-    const includePii = process.env.GRAY_S0R_SECRETS_ONLY !== "1";
-    const created = await createS0rScanner({
+    const includePii = process.env.GRAY_MODEL_SECRETS_ONLY !== "1";
+    const created = await createModelScanner({
       ort,
       modelPath: files.modelPath,
       tokenizerPath: files.tokenizerPath,
@@ -173,7 +173,7 @@ async function main() {
     });
     scanner = created.scan;
     // Warm up once before signaling ready so first user request does not pay JIT/init latency.
-    await scanner("S0R startup check");
+    await scanner("local model startup check");
   } catch (err) {
     writeHello({ error: String(err?.message || err) });
     process.exit(1);

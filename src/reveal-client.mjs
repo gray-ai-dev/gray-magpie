@@ -1,5 +1,5 @@
 // Bridges Magpie's `gray_request_reveal` plugin tool to the local Gray client's
-// reveal MCP service (~/.gray-local/.ipc/reveal.sock over UDS, with direct loopback HTTP fallback).
+// reveal MCP service (~/.gray-client/.ipc/reveal.sock over UDS, with direct loopback HTTP fallback).
 
 import net from "node:net";
 import readline from "node:readline";
@@ -25,7 +25,7 @@ function unwrapToolCallReply(msg, fallbackError) {
   return text;
 }
 
-/** Calls gray_request_reveal over ~/.gray-local/.ipc/reveal.sock (MCP JSON-RPC over UDS). */
+/** Calls gray_request_reveal over ~/.gray-client/.ipc/reveal.sock (MCP JSON-RPC over UDS). */
 function callRevealViaSocket(socketPath, args, signal) {
   if (signal?.aborted) {
     return Promise.reject(new Error("Reveal request cancelled or timed out"));
@@ -85,7 +85,7 @@ function callRevealViaSocket(socketPath, args, signal) {
     socket.on("error", finishErr);
     lines.on("error", finishErr);
     socket.once("close", () => {
-      if (!settled) finishErr(new Error("Gray Local reveal socket closed before responding"));
+      if (!settled) finishErr(new Error("The Gray app's reveal socket closed before responding"));
     });
     signal?.addEventListener("abort", onAbort, { once: true });
     socket.once("connect", () => {
@@ -147,12 +147,12 @@ async function callRevealViaHttp(uiPort, uiAuthToken, args, signal) {
     }),
     signal: reqSignal,
   });
-  if (!res.ok) throw new Error(`Gray Local MCP returned HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`The Gray app's MCP server returned HTTP ${res.status}`);
   let msg;
   try {
     msg = await res.json();
   } catch {
-    throw new Error("Gray Local MCP returned invalid JSON");
+    throw new Error("The Gray app's MCP server returned invalid JSON");
   }
   return unwrapToolCallReply(msg, "Reveal MCP error");
 }
@@ -161,7 +161,7 @@ async function callRevealViaHttp(uiPort, uiAuthToken, args, signal) {
 export async function executeRevealRequest(args, options = {}) {
   const { dataDir, signal } = options;
   const state = readLocalGrayState(dataDir);
-  if (!state.installed) throw new Error("Gray Local is not installed.");
+  if (!state.installed) throw new Error("The Gray app is not installed.");
 
   const payload = {
     placeholderToken: args?.placeholderToken,
@@ -182,7 +182,7 @@ export async function executeRevealRequest(args, options = {}) {
 
   const discovered = await discoverLocalGray({ dataDir });
   if (!discovered.running || !discovered.uiAuthToken) {
-    throw new Error("Gray Local is not running.");
+    throw new Error("The Gray app is not running.");
   }
   return callRevealViaHttp(discovered.uiPort, discovered.uiAuthToken, payload, signal);
 }

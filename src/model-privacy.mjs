@@ -1,36 +1,46 @@
-// Coordinates Gray S0R Small registration in Magpie's Settings → Privacy → Local model
-// menu and enforces the local Gray client (~/.gray-local) conflict guard:
-// when local Gray is running with privacy active, S0R in Magpie is deferred by default.
+// Coordinates Gray privacy model registration in Magpie's
+// Settings → Privacy → Local model menu and enforces the local Gray client
+// (~/.gray-client / ~/.gray-local) conflict guard: when local Gray is running with privacy
+// active, Magpie-side registration is deferred by default.
 
 import { discoverLocalGray } from "../local.mjs";
 import {
+  MODEL_DISPLAY_NAME,
+  MODEL_LABEL,
+  MODEL_VERSION,
+  formatModelLabel,
+} from "./model-config.mjs";
+import { MAGPIE_FLOOR, defaultPluginCacheDir } from "./model-scanner.mjs";
+import {
   defaultPluginModelDir,
-  downloadS0rModel,
+  downloadModel as defaultDownloadModel,
   ensureOrtRuntime,
-  findInstalledS0r,
-} from "./s0r-model.mjs";
-import { MAGPIE_FLOOR, defaultPluginCacheDir } from "./s0r-scanner.mjs";
+  findInstalledModel,
+} from "./model-store.mjs";
 
-export const S0R_MODEL_ID = "s0r-small";
-export const S0R_MODEL_NAME = "Gray S0R Small";
-export const S0R_DEFAULT_MIN_SCORE = MAGPIE_FLOOR;
+export const MODEL_ENTRY_ID = "gray-model";
+export const MODEL_DEFAULT_MIN_SCORE = MAGPIE_FLOOR;
 
-export function hasRegisteredS0rModel(pluginOptions) {
-  const models = pluginOptions?.models;
-  return Array.isArray(models) && models.some((m) => m && typeof m === "object" && m.id === S0R_MODEL_ID);
+export function isRegisteredModelEntry(entry) {
+  return Boolean(entry && typeof entry === "object" && entry.id === MODEL_ENTRY_ID);
 }
 
-export function createS0rCoordinator({
+export function hasRegisteredLocalModel(pluginOptions) {
+  const models = pluginOptions?.models;
+  return Array.isArray(models) && models.some(isRegisteredModelEntry);
+}
+
+export function createModelCoordinator({
   dataDir,
   rawOptions = {},
   cacheDir = defaultPluginCacheDir(),
   discoverLocal = discoverLocalGray,
-  findInstalled = findInstalledS0r,
-  downloadModel = downloadS0rModel,
+  findInstalled = findInstalledModel,
+  downloadModel = defaultDownloadModel,
   ensureRuntime = ensureOrtRuntime,
 } = {}) {
   const pluginModelDir = defaultPluginModelDir(cacheDir);
-  const registeredInMagpie = hasRegisteredS0rModel(rawOptions);
+  const registeredInMagpie = hasRegisteredLocalModel(rawOptions);
   let localClientActive = false;
   let downloading = false;
   let progress = null;
@@ -65,7 +75,7 @@ export function createS0rCoordinator({
             ok: false,
             conflict: true,
             errors: [
-              "Gray on-device privacy is active; Gray S0R in Magpie is skipped to avoid running two models. Pause Gray or pass force: true.",
+              `Gray on-device privacy is active; ${MODEL_LABEL} in Magpie is skipped to avoid running two models. Pause Gray or pass force: true.`,
             ],
             state: before,
           };
@@ -74,7 +84,7 @@ export function createS0rCoordinator({
         downloading = true;
         progress = null;
 
-        let installed = findInstalled({ grayLocalDataDir: dataDir, pluginModelDir });
+        let installed = findInstalled({ grayLocalDataDir: dataDir, pluginModelDir, cacheDir });
         if (!installed.installed) {
           const downloaded = await downloadModel({
             modelDir: pluginModelDir,
@@ -85,8 +95,11 @@ export function createS0rCoordinator({
           installed = {
             installed: true,
             source: "plugin",
+            rootDir: downloaded.rootDir || installed?.rootDir || pluginModelDir,
             weightsDir: downloaded.weightsDir,
             revision: downloaded.commitSha,
+            displayName: downloaded.manifest?.displayName || MODEL_DISPLAY_NAME,
+            version: downloaded.manifest?.version || MODEL_VERSION,
           };
         }
 
@@ -102,20 +115,26 @@ export function createS0rCoordinator({
             ok: false,
             conflict: true,
             errors: [
-              "Gray on-device privacy became active during download; Gray S0R registration in Magpie was skipped to avoid running two models.",
+              `Gray on-device privacy became active during download; ${MODEL_LABEL} registration in Magpie was skipped to avoid running two models.`,
             ],
             state,
           };
         }
         if (!installed.weightsDir) {
-          throw new Error("Gray S0R weights were not found on disk after installation");
+          throw new Error(`${MODEL_LABEL} weights were not found on disk after installation`);
         }
         const modelEntry = {
-          id: S0R_MODEL_ID,
-          name: S0R_MODEL_NAME,
-          path: installed.weightsDir,
+          id: MODEL_ENTRY_ID,
+          name: formatModelLabel({
+            displayName: installed.displayName,
+            version: installed.version,
+            source: installed.source,
+          }),
+          // Persist the stable root dir (e.g. ~/.gray-client/model) rather than an ephemeral
+          // releases/<id> subdir that Gray App may prune after future model upgrades.
+          path: installed.rootDir || installed.weightsDir,
           ...(installed.revision ? { revision: installed.revision } : {}),
-          minScore: S0R_DEFAULT_MIN_SCORE,
+          minScore: MODEL_DEFAULT_MIN_SCORE,
         };
         return { ok: true, modelEntry, state };
       } catch (err) {

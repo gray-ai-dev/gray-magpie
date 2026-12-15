@@ -1,10 +1,11 @@
-// Gray Local (~/.gray-local), the user's local Gray client: whether it runs on this machine, the
+// Gray Client (~/.gray-client, with legacy ~/.gray-local fallback): whether it runs on this machine, the
 // address and token of its local proxy, and a request's address on it. Node built-ins only.
 // Everything sent to the client, the probes and the requests it forwards, goes over node:http to
 // 127.0.0.1 with an agent of its own: never through globalThis.fetch (Magpie's per-account proxy
 // wraps that one), nor through an environment proxy (Node's NODE_USE_ENV_PROXY applies to its
 // global agents only).
 
+import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
 import net from "node:net"
@@ -55,15 +56,22 @@ export function isLoopbackHost(hostname) {
   )
 }
 
-/** The client's data directory: the one given, else GRAY_LOCAL_DATA_DIR, else ~/.gray-local. */
-export function resolveDataDir(overrideDir) {
-  const raw = String(overrideDir || process.env.GRAY_LOCAL_DATA_DIR || "").trim()
+/** The client's data directory: the one given, else GRAY_CLIENT_DATA_DIR/GRAY_LOCAL_DATA_DIR, else ~/.gray-client (falling back to existing ~/.gray-local). */
+export function resolveDataDir(overrideDir, { env = process.env, home = os.homedir() } = {}) {
+  const raw =
+    [overrideDir, env.GRAY_CLIENT_DATA_DIR, env.GRAY_LOCAL_DATA_DIR]
+      .map((value) => String(value ?? "").trim())
+      .find(Boolean) || ""
   if (raw) {
-    if (raw === "~") return os.homedir()
-    if (raw.startsWith("~/")) return path.join(os.homedir(), raw.slice(2))
+    if (raw === "~") return home
+    if (raw.startsWith("~/")) return path.join(home, raw.slice(2))
     return path.resolve(raw)
   }
-  return path.join(os.homedir(), ".gray-local")
+  const clientDir = path.join(home, ".gray-client")
+  if (fs.existsSync(clientDir)) return clientDir
+  const legacyDir = path.join(home, ".gray-local")
+  if (fs.existsSync(legacyDir)) return legacyDir
+  return clientDir
 }
 
 function readJsonSafe(filePath) {
@@ -151,29 +159,37 @@ export function daemonPidSignature(overrideDir) {
 }
 
 /**
- * A GET to 127.0.0.1 over node:http, direct: no redirect followed, ended at `timeoutMs` after it
- * starts however the answer trickles in, and at an answer larger than the cap.
+ * An HTTP request to 127.0.0.1 over node:http, direct: no redirect followed, ended at `timeoutMs`
+ * after it starts however the answer trickles in, and at an answer larger than the cap.
  */
-function loopbackGet(port, reqPath, headers, timeoutMs = PROBE_TIMEOUT_MS, agent = DIRECT, timers) {
+function loopbackRequest(port, reqPath, { method = "GET", headers = {}, body } = {}, timeoutMs = PROBE_TIMEOUT_MS, agent = DIRECT, timers) {
   const schedule = timers?.setTimeout ?? setTimeout
   const cancel = timers?.clearTimeout ?? clearTimeout
+  const payload = body === undefined ? null : Buffer.from(body, "utf8")
+  const reqHeaders = payload ? { ...headers, "content-length": String(payload.length) } : headers
   return new Promise((resolve, reject) => {
-    const req = http.request({ agent, hostname: "127.0.0.1", port, path: reqPath, method: "GET", headers }, (res) => {
+    const req = http.request({ agent, hostname: "127.0.0.1", port, path: reqPath, method, headers: reqHeaders }, (res) => {
       const chunks = []
       let size = 0
       res.on("data", (chunk) => {
         size += chunk.length
-        if (size > MAX_PROBE_BODY_BYTES) req.destroy(new Error("Gray Local loopback answer too large"))
+        if (size > MAX_PROBE_BODY_BYTES) req.destroy(new Error("Gray app loopback answer too large"))
         else chunks.push(chunk)
       })
       res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }))
       res.once("error", reject)
     })
-    const timer = schedule(() => req.destroy(new Error("Gray Local loopback request timed out")), timeoutMs)
+    const timer = schedule(() => req.destroy(new Error("Gray app loopback request timed out")), timeoutMs)
+    timer?.unref?.()
     req.once("close", () => cancel(timer))
     req.on("error", reject)
-    req.end()
+    if (payload) req.end(payload)
+    else req.end()
   })
+}
+
+function loopbackGet(port, reqPath, headers, timeoutMs = PROBE_TIMEOUT_MS, agent = DIRECT, timers) {
+  return loopbackRequest(port, reqPath, { method: "GET", headers }, timeoutMs, agent, timers)
 }
 
 /**
@@ -212,7 +228,7 @@ export function readLocalGrayState(overrideDir) {
 }
 
 /**
- * An agent of one connection, for one probe: the console's page is read on it first, and the
+ * An agent of one connection, for one probe: the console's proof is read on it first, and the
  * console token goes on that connection only. Should the console close it, the agent opens no
  * other, and the next request fails: the token never goes to a process that took the port since.
  */
@@ -221,7 +237,7 @@ function oneConnection() {
   let opened = false
   agent.createConnection = (options, callback) => {
     if (opened) {
-      callback(new Error("Gray Local's console closed the connection its page was read on"))
+      callback(new Error("The Gray app's console closed the connection its proof was read on"))
       return undefined
     }
     opened = true
@@ -230,18 +246,43 @@ function oneConnection() {
   return agent
 }
 
-/** What the client's console page carries at its start, as Gray Local writes it (core/ui/page.ts). */
-function consoleBootstrap(uiAuthToken) {
-  const token = JSON.stringify(uiAuthToken).replaceAll("<", "\\u003c").replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029")
-  return `window.__GRAY_UI_TOKEN__=${token};`
+/**
+ * The proof Gray Client's console gives that it holds the UI token, as Gray Client computes it
+ * (gray-client core/ui/server.ts uiListenerProof): HMAC-SHA256 under the token of the port the
+ * asker dialled and a nonce it chose. Gray Client's page no longer carries the token to a caller with no credential
+ * (2026-12-15), so the page cannot serve as this check any more.
+ */
+export function uiListenerProof(uiAuthToken, port, nonce) {
+  return crypto.createHmac("sha256", uiAuthToken).update(`gray-ui-listener-proof\0${port}\0${nonce}`).digest("base64url")
+}
+
+/**
+ * Whether the listener `get` reaches on `port` answers a fresh nonce with the proof for `uiAuthToken`. The proof
+ * names the port this probe dialled, so a process on that port cannot pass off the real console's answer.
+ */
+async function provesToken(get, uiAuthToken, port) {
+  const nonce = crypto.randomBytes(24).toString("base64url")
+  const res = await get(`/api/ui/proof?nonce=${nonce}`)
+  if (res.status !== 200) return false
+  let proof
+  try {
+    proof = JSON.parse(res.body)?.proof
+  } catch {
+    return false
+  }
+  if (typeof proof !== "string") return false
+  const got = Buffer.from(proof)
+  const expected = Buffer.from(uiListenerProof(uiAuthToken, port, nonce))
+  return got.length === expected.length && crypto.timingSafeEqual(got, expected)
 }
 
 const jsonOf = (res) => (res.status >= 200 && res.status < 300 ? JSON.parse(res.body) : undefined)
 
 /**
- * Whether the client runs now, and only when the answers are Gray Local's own. Its console is asked
- * first with no credential: its page must carry the console token tokens.json holds, so a token
- * goes only to the console it belongs to, and only on the connection that page came on. Then, with
+ * Whether the client runs now, and only when the answers are Gray Client's own. Its console is asked
+ * first with no credential: it must prove it holds the console token tokens.json holds
+ * (`uiListenerProof` of a fresh nonce), so a token goes only to the console it belongs to, and only
+ * on the connection that proof came on. Then, with
  * that token, /api/overview must name the proxy, listening on a port it names, and the proxy token
  * in tokens.json. Any other answer, or none, is a client that is not running; `timeoutMs` bounds
  * the whole probe.
@@ -267,11 +308,10 @@ export async function discoverLocalGray({ dataDir, timeoutMs = PROBE_TIMEOUT_MS,
   let routing
   try {
     try {
-      const page = await get("/", { accept: "text/html" })
-      if (page.status !== 200 || !page.body.includes(consoleBootstrap(state.uiAuthToken))) return notRunning
+      if (!(await provesToken((reqPath) => get(reqPath, { accept: "application/json" }), state.uiAuthToken, state.uiPort))) return notRunning
       overview = jsonOf(await get("/api/overview", withToken))
     } catch {
-      // not listening, too slow, too large, not JSON, or the page's connection closed
+      // not listening, too slow, too large, not JSON, or the proof's connection closed
     }
     if (overview?.proxy?.listening !== true || !validPort(overview?.proxy?.port) || overview?.genericSetup?.localProxyToken !== state.localProxyToken) {
       return notRunning
@@ -300,6 +340,58 @@ export async function discoverLocalGray({ dataDir, timeoutMs = PROBE_TIMEOUT_MS,
     upstreamBaseUrl: typeof upstream === "string" ? upstream : "",
     dropsMagpieHeaders: saysRouting(overview) ? overview.routing.enabled === true : routing?.settings?.enabled === true,
     dropsLocalIds: saysRouting(overview),
+  }
+}
+
+/**
+ * Pushes the plugin's live status to Gray Client's control API over loopback, preserving the exact
+ * verify-before-credential invariant of `discoverLocalGray`: the console's proof is read first with no
+ * credential on a single keep-alive connection (`oneConnection`), and `X-Gray-UI-Token` is sent on
+ * that connection only when the proof matches `uiListenerProof(uiAuthToken, nonce)`. Never throws; returns
+ * true when Gray Client accepted the heartbeat.
+ */
+export async function postLocalHeartbeat(payload, { dataDir, timeoutMs = PROBE_TIMEOUT_MS, now = Date.now, timers } = {}) {
+  const state = readLocalGrayState(dataDir)
+  if (!state.installed || !state.uiAuthToken) return false
+
+  const deadline = now() + timeoutMs
+  const agent = oneConnection()
+  try {
+    const proven = await provesToken(
+      (reqPath) => loopbackRequest(
+        state.uiPort,
+        reqPath,
+        { method: "GET", headers: { accept: "application/json" } },
+        Math.max(0, deadline - now()),
+        agent,
+        timers,
+      ),
+      state.uiAuthToken,
+      state.uiPort,
+    )
+    if (!proven) return false
+    const remaining = deadline - now()
+    if (remaining <= 0) return false
+    const res = await loopbackRequest(
+      state.uiPort,
+      "/api/integrations/magpie/heartbeat",
+      {
+        method: "POST",
+        headers: {
+          "X-Gray-UI-Token": state.uiAuthToken,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      },
+      remaining,
+      agent,
+      timers,
+    )
+    return res.status >= 200 && res.status < 300
+  } catch {
+    return false
+  } finally {
+    agent.destroy()
   }
 }
 
@@ -463,7 +555,7 @@ const DECODERS = {
 }
 
 /**
- * The decoders a Content-Encoding takes, last coding first, as fetch and Gray Local's proxy undo
+ * The decoders a Content-Encoding takes, last coding first, as fetch and Gray Client's proxy undo
  * them (`gzip, br` was gzipped, then compressed with Brotli). A coding none of them knows leaves the
  * body as it came, as fetch does.
  */

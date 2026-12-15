@@ -1,11 +1,26 @@
-// Pure-JS S0R-small tokenizer, windowed ONNX scanner, Magpie label/score adapter,
-// and runtime resolver. Zero package.json dependencies: resolves onnxruntime-node
-// dynamically from env override, plugin cache, local Gray client, or Node resolution.
+// Pure-JS local privacy model tokenizer, windowed ONNX scanner, Magpie label/score
+// adapter, and runtime resolver. Zero package.json dependencies: resolves
+// onnxruntime-node dynamically from env override, plugin cache, local Gray client,
+// or Node resolution.
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { availableParallelism, homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { resolveDataDir } from "../local.mjs";
+import {
+  FALLBACK_MODEL_FILES,
+  LOCAL_CONFIG_FILE,
+  LOCAL_TOKENIZER_FILE,
+  MANIFEST_FILE,
+  MODEL_DISPLAY_NAME,
+  MODEL_LABEL,
+  MODEL_ONNX_DIR,
+  MODEL_ONNX_EXT,
+  MODEL_ONNX_REL_PATH,
+} from "./model-config.mjs";
+
+const SAFE_RELEASE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 export const WINDOW = 1024;
 export const OVERLAP = 128;
@@ -33,9 +48,9 @@ const pair = (left, right) => `${left}:${right}`;
 const earlier = (a, b) => a.rank < b.rank || (a.rank === b.rank && a.left < b.left);
 
 /**
- * Calibrate raw S0R credential probability [SECRET_CUT, 1] monotonically into
+ * Calibrate raw credential probability [SECRET_CUT, 1] monotonically into
  * Magpie's [MAGPIE_FLOOR, 1] range so Magpie's default threshold (0.5) matches
- * S0R's calibrated SECRET_CUT (0.12) while higher UI thresholds remain meaningful.
+ * the calibrated SECRET_CUT (0.12) while higher UI thresholds remain meaningful.
  */
 export function calibrateSecretScore(raw) {
   if (!Number.isFinite(raw) || raw < SECRET_CUT) return 0;
@@ -44,8 +59,8 @@ export function calibrateSecretScore(raw) {
   return Math.min(1, Math.max(MAGPIE_FLOOR, scaled));
 }
 
-/** Map a single id2label entry from S0R config.json to a Magpie redact label or null. */
-export function mapS0rLabelToMagpie(rawLabel) {
+/** Map a single id2label entry from model config.json to a Magpie redact label or null. */
+export function mapModelLabelToMagpie(rawLabel) {
   if (typeof rawLabel !== "string" || rawLabel === "O") return null;
   if (CREDENTIAL_LABEL_RE.test(rawLabel)) return "secret";
   const dash = rawLabel.indexOf("-");
@@ -53,7 +68,7 @@ export function mapS0rLabelToMagpie(rawLabel) {
   return LABEL_TO_MAGPIE.get(base) ?? null;
 }
 
-/** Resolve cache directory for plugin-managed S0R weights and optional ORT runtime. */
+/** Resolve cache directory for plugin-managed model weights and optional ORT runtime. */
 export function defaultPluginCacheDir(env = process.env, platform = process.platform, home = homedir()) {
   const explicit = String(env.GRAY_MAGPIE_CACHE_DIR || "").trim();
   if (explicit) return resolve(explicit);
@@ -74,15 +89,15 @@ export function ortCandidatePaths({
   home = homedir(),
 } = {}) {
   const out = [];
-  const explicit = String(env.GRAY_S0R_ORT_PATH || "").trim();
+  const explicit = String(env.GRAY_MODEL_ORT_PATH || "").trim();
   if (explicit) out.push(explicit);
-  out.push(join(cacheDir, "s0r-runtime", "node_modules", "onnxruntime-node"));
-  const grayData = String(env.GRAY_LOCAL_DATA_DIR || "").trim() || join(home, ".gray-local");
-  out.push(join(grayData, "runtime", "node_modules", "onnxruntime-node"));
+  out.push(join(cacheDir, "model-runtime", "node_modules", "onnxruntime-node"));
+  out.push(join(resolveDataDir(undefined, { env, home }), "runtime", "node_modules", "onnxruntime-node"));
   if (platform === "darwin") {
     out.push("/Applications/Gray.app/Contents/Resources/runtime/node_modules/onnxruntime-node");
     out.push(join(home, "Applications", "Gray.app", "Contents", "Resources", "runtime", "node_modules", "onnxruntime-node"));
   }
+  out.push(join(home, ".local", "share", "gray-client", "runtime", "node_modules", "onnxruntime-node"));
   out.push(join(home, ".local", "share", "gray-local", "runtime", "node_modules", "onnxruntime-node"));
   return out;
 }
@@ -121,47 +136,101 @@ export function loadOrtRuntime(options = {}) {
     errors.push(err?.message || String(err));
   }
   throw new Error(
-    `onnxruntime-node is not installed (install Gray S0R Small in Magpie → Settings → Plugins or install Gray Local): ${errors[0] || "module not found"}`,
+    `onnxruntime-node is not installed (install ${MODEL_LABEL} in Magpie → Settings → Plugins or install the Gray app): ${errors[0] || "module not found"}`,
   );
+}
+
+function isSafeRelativeArtifactPath(relPath) {
+  if (typeof relPath !== "string" || !relPath || isAbsolute(relPath) || relPath.startsWith("/") || relPath.endsWith("/")) {
+    return false;
+  }
+  return !relPath.split("/").some((part) => !part || part === "." || part === ".." || part.includes("\\"));
+}
+
+function readActiveReleaseDir(modelDir) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(modelDir, "active.json"), "utf8"));
+    if (!parsed || parsed.schemaVersion !== 1 || typeof parsed.release !== "string") return null;
+    if (!SAFE_RELEASE_ID_RE.test(parsed.release)) return null;
+    const candidate = join(modelDir, "releases", parsed.release);
+    return statSync(candidate, { throwIfNoEntry: false })?.isDirectory() ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+function findOnnxInRoot(root) {
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, MANIFEST_FILE), "utf8"));
+    const rel = manifest?.artifactPath;
+    if (typeof rel === "string" && rel.endsWith(MODEL_ONNX_EXT) && isSafeRelativeArtifactPath(rel)) {
+      const candidate = join(root, rel);
+      if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+    }
+  } catch {}
+
+  const configuredPath = join(root, MODEL_ONNX_REL_PATH);
+  if (statSync(configuredPath, { throwIfNoEntry: false })?.isFile()) return configuredPath;
+
+  const onnxSubdir = join(root, MODEL_ONNX_DIR);
+  if (statSync(onnxSubdir, { throwIfNoEntry: false })?.isDirectory()) {
+    try {
+      const entries = readdirSync(onnxSubdir)
+        .filter((name) => name.endsWith(MODEL_ONNX_EXT))
+        .sort();
+      for (const name of entries) {
+        const candidate = join(onnxSubdir, name);
+        if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+      }
+    } catch {}
+  }
+
+  for (const rel of FALLBACK_MODEL_FILES) {
+    if (!isSafeRelativeArtifactPath(rel)) continue;
+    const candidate = join(root, rel);
+    if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+  }
+  return null;
 }
 
 /**
  * Resolve model, tokenizer, and config file paths from either a weights directory
- * (e.g. ~/.gray-local/models/s0r or <cache>/s0r/current) or a direct .onnx file path.
+ * (e.g. ~/.gray-client/model or <cache>/model/current) or a direct .onnx file path.
  */
 export function resolveWeightsFiles(weightsPath) {
   const abs = resolve(String(weightsPath || ""));
   const st = statSync(abs, { throwIfNoEntry: false });
-  if (!st) throw new Error(`S0R weights path does not exist: ${abs}`);
+  if (!st) throw new Error(`${MODEL_DISPLAY_NAME} weights path does not exist: ${abs}`);
   if (st.isFile()) {
     const dir = dirname(abs);
     const parent = dirname(dir);
-    const tokenizerPath = existsSync(join(dir, "tokenizer.json"))
-      ? join(dir, "tokenizer.json")
-      : join(parent, "tokenizer.json");
-    const configPath = existsSync(join(dir, "config.json"))
-      ? join(dir, "config.json")
-      : join(parent, "config.json");
+    const tokenizerPath = existsSync(join(dir, LOCAL_TOKENIZER_FILE))
+      ? join(dir, LOCAL_TOKENIZER_FILE)
+      : join(parent, LOCAL_TOKENIZER_FILE);
+    const configPath = existsSync(join(dir, LOCAL_CONFIG_FILE))
+      ? join(dir, LOCAL_CONFIG_FILE)
+      : join(parent, LOCAL_CONFIG_FILE);
     if (!existsSync(tokenizerPath) || !existsSync(configPath)) {
-      throw new Error(`Missing tokenizer.json or config.json beside ${abs}`);
+      throw new Error(`Missing ${LOCAL_TOKENIZER_FILE} or ${LOCAL_CONFIG_FILE} beside ${abs}`);
     }
-    return { modelPath: abs, tokenizerPath, configPath, dir };
+    return { modelPath: abs, tokenizerPath, configPath, dir: dirname(configPath) };
   }
-  if (!st.isDirectory()) throw new Error(`S0R weights path must be a file or directory: ${abs}`);
-  const roots = [join(abs, "current"), abs];
+  if (!st.isDirectory()) throw new Error(`${MODEL_DISPLAY_NAME} weights path must be a file or directory: ${abs}`);
+  const activeRelease = readActiveReleaseDir(abs);
+  const roots = [activeRelease, join(abs, "current"), abs].filter(Boolean);
   for (const root of roots) {
     if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) continue;
-    const tokenizerPath = join(root, "tokenizer.json");
-    const configPath = join(root, "config.json");
+    const tokenizerPath = join(root, LOCAL_TOKENIZER_FILE);
+    const configPath = join(root, LOCAL_CONFIG_FILE);
     if (!existsSync(tokenizerPath) || !existsSync(configPath)) continue;
-    for (const rel of ["s0r-small.onnx", join("onnx", "model.onnx"), "model.onnx"]) {
-      const modelPath = join(root, rel);
-      if (statSync(modelPath, { throwIfNoEntry: false })?.isFile()) {
-        return { modelPath, tokenizerPath, configPath, dir: root };
-      }
+    const modelPath = findOnnxInRoot(root);
+    if (modelPath) {
+      return { modelPath, tokenizerPath, configPath, dir: root };
     }
   }
-  throw new Error(`Incomplete S0R model directory (expected model .onnx, tokenizer.json, config.json): ${abs}`);
+  throw new Error(
+    `Incomplete ${MODEL_DISPLAY_NAME} model directory (expected model ${MODEL_ONNX_EXT}, ${LOCAL_TOKENIZER_FILE}, ${LOCAL_CONFIG_FILE}): ${abs}`,
+  );
 }
 
 /** Merge byte pairs in vocab rank order, keeping the source codepoint extent. */
@@ -247,7 +316,7 @@ export function readTokenizer(file) {
     template?.type !== "TemplateProcessing" ||
     (added ?? []).some((token) => token.single_word || token.lstrip || token.rstrip)
   ) {
-    throw new Error("Unsupported S0R tokenizer");
+    throw new Error(`Unsupported ${MODEL_DISPLAY_NAME} tokenizer`);
   }
 
   // Normalize PCRE/Python inline case-insensitive groups like (?i:'s|'t|...) so the
@@ -269,7 +338,7 @@ export function readTokenizer(file) {
   );
   const vocabId = (symbol) => {
     const id = model.vocab[symbol];
-    if (!Number.isInteger(id)) throw new Error("Invalid S0R vocabulary");
+    if (!Number.isInteger(id)) throw new Error(`Invalid ${MODEL_DISPLAY_NAME} vocabulary`);
     return id;
   };
   let extra = 256;
@@ -284,17 +353,17 @@ export function readTokenizer(file) {
     ]),
   );
   const boundary = template.single.findIndex((piece) => "Sequence" in piece && piece.Sequence.id === "A");
-  if (boundary < 0) throw new Error("Invalid S0R tokenizer template");
+  if (boundary < 0) throw new Error(`Invalid ${MODEL_DISPLAY_NAME} tokenizer template`);
   function specialIds(pieces) {
     return pieces.flatMap((piece) => {
-      if (!("SpecialToken" in piece)) throw new Error("Invalid S0R tokenizer template");
+      if (!("SpecialToken" in piece)) throw new Error(`Invalid ${MODEL_DISPLAY_NAME} tokenizer template`);
       return template.special_tokens[piece.SpecialToken.id].ids;
     });
   }
   const prefix = specialIds(template.single.slice(0, boundary));
   const suffix = specialIds(template.single.slice(boundary + 1));
   const room = WINDOW - prefix.length - suffix.length;
-  if (room <= OVERLAP) throw new Error("Invalid S0R tokenizer window");
+  if (room <= OVERLAP) throw new Error(`Invalid ${MODEL_DISPLAY_NAME} tokenizer window`);
 
   function encode(text) {
     const pieces = [];
@@ -438,10 +507,10 @@ function resolveOverlaps(spans) {
 }
 
 /**
- * Create a reusable S0R scanner returning UTF-8 byte-offset spans compatible with
- * Magpie's pf-serve protocol: `{ start, end, score, label }`.
+ * Create a reusable local privacy model scanner returning UTF-8 byte-offset spans
+ * compatible with Magpie's pf-serve protocol: `{ start, end, score, label }`.
  */
-export async function createS0rScanner({
+export async function createModelScanner({
   ort,
   modelPath,
   tokenizerPath,
@@ -453,10 +522,10 @@ export async function createS0rScanner({
   const numLabels = Object.keys(id2label ?? {}).length;
   const labelMap = Array.from({ length: numLabels }, (_, i) => {
     const raw = id2label[i];
-    if (typeof raw !== "string") throw new Error("Invalid S0R label indices");
-    return mapS0rLabelToMagpie(raw);
+    if (typeof raw !== "string") throw new Error(`Invalid ${MODEL_DISPLAY_NAME} label indices`);
+    return mapModelLabelToMagpie(raw);
   });
-  if (!labelMap.includes("secret")) throw new Error("S0R has no credential labels");
+  if (!labelMap.includes("secret")) throw new Error(`${MODEL_DISPLAY_NAME} has no credential labels`);
 
   const activeLabels = includePii
     ? [...new Set(labelMap.filter(Boolean))]
@@ -505,7 +574,7 @@ export async function createS0rScanner({
         logits.data.length !== ids.length * numLabels ||
         !logits.data.every(Number.isFinite)
       ) {
-        throw new Error("Invalid S0R logits");
+        throw new Error(`Invalid ${MODEL_DISPLAY_NAME} logits`);
       }
 
       const sums = new Float64Array(activeLabels.length);
@@ -532,7 +601,7 @@ export async function createS0rScanner({
     }
 
     const found = [];
-    // Secrets use S0R's calibrated valueSpans expansion and score calibration into [0.5, 1.0].
+    // Secrets use calibrated valueSpans expansion and score calibration into [0.5, 1.0].
     const secretRuns = positiveRuns(pieces, bucketScores[secretBucket], SECRET_CUT);
     for (const span of secretValueSpans(chars, secretRuns)) {
       const byteStart = utf8[span.start];

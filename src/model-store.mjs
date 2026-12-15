@@ -1,8 +1,9 @@
 // Hugging Face Hub downloader, integrity verifier, and local reuse manager for
-// Gray S0R-small (gray-ai/s0r-small). Pure Node built-ins only.
-// Enforces HTTPS-only downloads, official-origin HF_TOKEN scoping, 40-hex commit
-// pinning, fail-closed SHA-256 / Git-blob SHA-1 verification across all 3 runtime
-// files (model, tokenizer, config), and atomic staging directory swap.
+// the Gray privacy model configured in `model.config.json`. Pure Node
+// built-ins only. Enforces HTTPS-only downloads, official-origin HF_TOKEN
+// scoping, 40-hex commit pinning, fail-closed SHA-256 / Git-blob SHA-1
+// verification across all 3 runtime files (model, tokenizer, config), and
+// atomic staging directory swap.
 
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -18,23 +19,38 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { defaultPluginCacheDir, findOrtPath, resolveWeightsFiles } from "./s0r-scanner.mjs";
+import {
+  DEFAULT_MODEL_CONFIG_FILE,
+  DEFAULT_MODEL_HF_ENDPOINT,
+  DEFAULT_MODEL_HF_FALLBACK_ENDPOINTS,
+  DEFAULT_MODEL_HF_REPO,
+  DEFAULT_MODEL_HF_REVISION,
+  DEFAULT_MODEL_TOKENIZER_FILE,
+  FALLBACK_MODEL_FILES,
+  LOCAL_CONFIG_FILE,
+  LOCAL_TOKENIZER_FILE,
+  MANIFEST_FILE,
+  MODEL_DIR_NAME,
+  MODEL_DISPLAY_NAME,
+  MODEL_ONNX_REL_PATH,
+  MODEL_SLUG,
+  MODEL_VERSION,
+} from "./model-config.mjs";
+import { resolveDataDir } from "../local.mjs";
+import { defaultPluginCacheDir, findOrtPath, resolveWeightsFiles } from "./model-scanner.mjs";
 import pkg from "../package.json" with { type: "json" };
 
-export const DEFAULT_S0R_HF_REPO = "gray-ai/s0r-small";
-export const DEFAULT_S0R_HF_ENDPOINT = "https://huggingface.co";
-export const DEFAULT_S0R_HF_FALLBACK_ENDPOINTS = Object.freeze(["https://hf-mirror.com"]);
+export {
+  DEFAULT_MODEL_HF_ENDPOINT,
+  DEFAULT_MODEL_HF_FALLBACK_ENDPOINTS,
+  DEFAULT_MODEL_HF_REPO,
+};
 export const DEFAULT_ORT_VERSION = "1.31.1";
 
-const MODEL_FILES = Object.freeze(["onnx/model.onnx", "model.onnx", "s0r-small.onnx"]);
-const LOCAL_MODEL_FILE = "s0r-small.onnx";
-const LOCAL_TOKENIZER_FILE = "tokenizer.json";
-const LOCAL_CONFIG_FILE = "config.json";
-const MANIFEST_FILE = "manifest.json";
-const USER_AGENT = `gray-magpie/${pkg.version} (s0r-model)`;
+const USER_AGENT = `gray-magpie/${pkg.version} (local-model)`;
 
 const COMMIT_SHA_RE = /^[a-f0-9]{40}$/i;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
@@ -46,16 +62,15 @@ const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const ORT_INSTALL_TIMEOUT_MS = 3 * 60 * 1000;
 
 export function defaultPluginModelDir(cacheDir = defaultPluginCacheDir()) {
-  return join(cacheDir, "s0r");
+  return join(cacheDir, MODEL_DIR_NAME);
 }
 
 export function defaultGrayLocalModelDir(dataDir) {
-  const base = dataDir || String(process.env.GRAY_LOCAL_DATA_DIR || "").trim() || join(homedir(), ".gray-local");
-  return join(base, "models", "s0r");
+  return join(resolveDataDir(dataDir), MODEL_DIR_NAME);
 }
 
 function assertHttpsOrigin(raw) {
-  const parsed = new URL(String(raw || DEFAULT_S0R_HF_ENDPOINT).trim());
+  const parsed = new URL(String(raw || DEFAULT_MODEL_HF_ENDPOINT).trim());
   if (parsed.protocol !== "https:") throw new Error(`Endpoint must use HTTPS: ${raw}`);
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error(`Endpoint must be a plain origin/path: ${raw}`);
@@ -120,40 +135,46 @@ function digestOf(sibling, headers) {
 function validateStagedJson(configPath, tokenizerPath) {
   const cfg = JSON.parse(readFileSync(configPath, "utf8"));
   const id2label = cfg?.id2label;
-  if (!id2label || typeof id2label !== "object") throw new Error("config.json is missing id2label");
+  if (!id2label || typeof id2label !== "object") throw new Error(`${LOCAL_CONFIG_FILE} is missing id2label`);
   const keys = Object.keys(id2label);
-  if (keys.length === 0) throw new Error("config.json has empty id2label");
+  if (keys.length === 0) throw new Error(`${LOCAL_CONFIG_FILE} has empty id2label`);
   let hasCred = false;
   for (let i = 0; i < keys.length; i++) {
     const label = id2label[String(i)];
-    if (typeof label !== "string") throw new Error(`config.json id2label index ${i} is missing`);
+    if (typeof label !== "string") throw new Error(`${LOCAL_CONFIG_FILE} id2label index ${i} is missing`);
     if (CREDENTIAL_LABEL_RE.test(label)) hasCred = true;
   }
-  if (!hasCred) throw new Error("config.json has no credential labels");
+  if (!hasCred) throw new Error(`${LOCAL_CONFIG_FILE} has no credential labels`);
   const tok = JSON.parse(readFileSync(tokenizerPath, "utf8"));
-  if (tok?.model?.type !== "BPE") throw new Error("tokenizer.json must be a Hugging Face BPE tokenizer");
+  if (tok?.model?.type !== "BPE") throw new Error(`${LOCAL_TOKENIZER_FILE} must be a Hugging Face BPE tokenizer`);
 }
 
 function assertInsideRealRoot(rootReal, targetPath) {
   const real = realpathSync(targetPath);
   if (real !== rootReal && !real.startsWith(`${rootReal}${sep}`)) {
-    throw new Error(`Path escapes managed S0R directory: ${targetPath}`);
+    throw new Error(`Path escapes managed ${MODEL_DISPLAY_NAME} directory: ${targetPath}`);
   }
   return real;
 }
 
 /**
- * Inspect already-installed S0R weights, preferring ~/.gray-local/models/s0r when valid
- * so users who installed Gray Local never download a duplicate ~209 MB model.
+ * Inspect already-installed local model weights, preferring ~/.gray-client/model (or legacy ~/.gray-local/model)
+ * before plugin-managed cache dirs so users who installed the Gray app never
+ * download duplicate weights.
  */
-export function findInstalledS0r({
+export function findInstalledModel({
   grayLocalDataDir,
-  pluginModelDir = defaultPluginModelDir(),
+  pluginModelDir,
+  cacheDir = defaultPluginCacheDir(),
 } = {}) {
-  for (const { source, dir } of [
-    { source: "gray-local", dir: defaultGrayLocalModelDir(grayLocalDataDir) },
-    { source: "plugin", dir: pluginModelDir },
-  ]) {
+  const resolvedPluginDir = pluginModelDir ?? defaultPluginModelDir(cacheDir);
+
+  const candidates = [
+    { source: "gray-client", dir: defaultGrayLocalModelDir(grayLocalDataDir) },
+    { source: "plugin", dir: resolvedPluginDir },
+  ];
+
+  for (const { source, dir } of candidates) {
     try {
       const files = resolveWeightsFiles(dir);
       const rootReal = realpathSync(dir);
@@ -185,7 +206,10 @@ export function findInstalledS0r({
         rootDir: dir,
         modelPath: files.modelPath,
         revision: typeof manifest?.commitSha === "string" && COMMIT_SHA_RE.test(manifest.commitSha) ? manifest.commitSha : null,
-        repo: typeof manifest?.repo === "string" ? manifest.repo : DEFAULT_S0R_HF_REPO,
+        repo: typeof manifest?.repo === "string" ? manifest.repo : DEFAULT_MODEL_HF_REPO,
+        displayName: typeof manifest?.displayName === "string" && manifest.displayName.trim() ? manifest.displayName.trim() : null,
+        version: typeof manifest?.version === "string" && manifest.version.trim() ? manifest.version.trim() : null,
+        slug: typeof manifest?.slug === "string" && manifest.slug.trim() ? manifest.slug.trim() : null,
       };
     } catch {}
   }
@@ -193,10 +217,13 @@ export function findInstalledS0r({
     installed: false,
     source: null,
     weightsDir: null,
-    rootDir: pluginModelDir,
+    rootDir: resolvedPluginDir,
     modelPath: null,
     revision: null,
-    repo: DEFAULT_S0R_HF_REPO,
+    repo: DEFAULT_MODEL_HF_REPO,
+    displayName: null,
+    version: null,
+    slug: null,
   };
 }
 
@@ -204,7 +231,7 @@ async function fetchRemoteMeta({ endpoints, token, fetchImpl, signal }) {
   let lastError = null;
   for (const ep of endpoints) {
     try {
-      const url = `${ep}/api/models/${DEFAULT_S0R_HF_REPO}/revision/main?blobs=true`;
+      const url = `${ep}/api/models/${DEFAULT_MODEL_HF_REPO}/revision/${encodeURIComponent(DEFAULT_MODEL_HF_REVISION)}?blobs=true`;
       const res = await fetchHttps(url, {
         headers: { accept: "application/json" },
         fetchImpl,
@@ -222,32 +249,48 @@ async function fetchRemoteMeta({ endpoints, token, fetchImpl, signal }) {
         throw new Error("External ONNX data files (*.onnx_data) are not supported");
       }
       const byPath = new Map(siblings.map((s) => [s.rfilename, s]));
-      const modelSibling = MODEL_FILES.map((f) => byPath.get(f)).find(Boolean);
-      const tokSibling = byPath.get(LOCAL_TOKENIZER_FILE);
-      const cfgSibling = byPath.get(LOCAL_CONFIG_FILE);
+      const modelSibling = FALLBACK_MODEL_FILES.map((f) => byPath.get(f)).find(Boolean);
+      const tokSibling = byPath.get(DEFAULT_MODEL_TOKENIZER_FILE) ?? byPath.get(LOCAL_TOKENIZER_FILE);
+      const cfgSibling = byPath.get(DEFAULT_MODEL_CONFIG_FILE) ?? byPath.get(LOCAL_CONFIG_FILE);
       if (!modelSibling || !tokSibling || !cfgSibling) {
-        throw new Error(`Repository ${DEFAULT_S0R_HF_REPO} is missing required S0R files`);
+        throw new Error(`Repository ${DEFAULT_MODEL_HF_REPO} is missing required ${MODEL_DISPLAY_NAME} files`);
       }
       const modelDigest = digestOf(modelSibling);
       if (!modelDigest.sha256) throw new Error(`Model file ${modelSibling.rfilename} is missing LFS SHA-256`);
       const tokDigest = digestOf(tokSibling);
       const cfgDigest = digestOf(cfgSibling);
-      if (!tokDigest.sha256 && !tokDigest.blobSha1) throw new Error("tokenizer.json is missing digest metadata");
-      if (!cfgDigest.sha256 && !cfgDigest.blobSha1) throw new Error("config.json is missing digest metadata");
+      if (!tokDigest.sha256 && !tokDigest.blobSha1) throw new Error(`${LOCAL_TOKENIZER_FILE} is missing digest metadata`);
+      if (!cfgDigest.sha256 && !cfgDigest.blobSha1) throw new Error(`${LOCAL_CONFIG_FILE} is missing digest metadata`);
       return {
         endpointUsed: ep,
         commitSha,
         specs: [
-          { remotePath: modelSibling.rfilename, localName: LOCAL_MODEL_FILE, sha256: modelDigest.sha256, blobSha1: null, size: Number(modelSibling.lfs?.size ?? modelSibling.size ?? 0) },
-          { remotePath: tokSibling.rfilename, localName: LOCAL_TOKENIZER_FILE, ...tokDigest, size: Number(tokSibling.lfs?.size ?? tokSibling.size ?? 0) },
-          { remotePath: cfgSibling.rfilename, localName: LOCAL_CONFIG_FILE, ...cfgDigest, size: Number(cfgSibling.lfs?.size ?? cfgSibling.size ?? 0) },
+          {
+            remotePath: modelSibling.rfilename,
+            localName: MODEL_ONNX_REL_PATH,
+            sha256: modelDigest.sha256,
+            blobSha1: null,
+            size: Number(modelSibling.lfs?.size ?? modelSibling.size ?? 0),
+          },
+          {
+            remotePath: tokSibling.rfilename,
+            localName: LOCAL_TOKENIZER_FILE,
+            ...tokDigest,
+            size: Number(tokSibling.lfs?.size ?? tokSibling.size ?? 0),
+          },
+          {
+            remotePath: cfgSibling.rfilename,
+            localName: LOCAL_CONFIG_FILE,
+            ...cfgDigest,
+            size: Number(cfgSibling.lfs?.size ?? cfgSibling.size ?? 0),
+          },
         ],
       };
     } catch (err) {
       lastError = err;
     }
   }
-  throw lastError || new Error(`Could not query Hugging Face repo ${DEFAULT_S0R_HF_REPO}`);
+  throw lastError || new Error(`Could not query Hugging Face repo ${DEFAULT_MODEL_HF_REPO}`);
 }
 
 async function downloadVerified({ url, destPath, spec, commitSha, token, fetchImpl, signal, onProgress }) {
@@ -264,6 +307,8 @@ async function downloadVerified({ url, destPath, spec, commitSha, token, fetchIm
     throw new Error(`Header SHA-256 mismatch for ${spec.remotePath}`);
   }
   if (!res.body) throw new Error(`Empty response body for ${spec.remotePath}`);
+
+  mkdirSync(dirname(destPath), { recursive: true, mode: 0o700 });
 
   const sha256Hash = createHash("sha256");
   const blobChunks = !spec.sha256 && spec.blobSha1 ? [] : null;
@@ -295,14 +340,14 @@ async function downloadVerified({ url, destPath, spec, commitSha, token, fetchIm
 }
 
 /**
- * Download Gray S0R-small from Hugging Face Hub (with hf-mirror.com fallback),
- * verify all 3 files fail-closed, validate config/tokenizer, and atomically swap
- * into `<modelDir>/current`.
+ * Download the configured local privacy model from Hugging Face Hub (with
+ * configured mirror fallback), verify all 3 files fail-closed, validate
+ * config/tokenizer, and atomically swap into `<modelDir>/current`.
  */
-export async function downloadS0rModel({
+export async function downloadModel({
   modelDir = defaultPluginModelDir(),
   endpoint,
-  fallbackEndpoints = DEFAULT_S0R_HF_FALLBACK_ENDPOINTS,
+  fallbackEndpoints = DEFAULT_MODEL_HF_FALLBACK_ENDPOINTS,
   fetchImpl = globalThis.fetch,
   env = process.env,
   signal,
@@ -311,7 +356,7 @@ export async function downloadS0rModel({
   const offline = String(env.HF_HUB_OFFLINE || "").trim().toLowerCase();
   if (offline === "1" || offline === "true" || offline === "yes") throw new Error("HF_HUB_OFFLINE is enabled");
 
-  const primary = assertHttpsOrigin(endpoint || env.HF_ENDPOINT || DEFAULT_S0R_HF_ENDPOINT);
+  const primary = assertHttpsOrigin(endpoint || env.HF_ENDPOINT || DEFAULT_MODEL_HF_ENDPOINT);
   const endpoints = [...new Set([primary, ...fallbackEndpoints.map(assertHttpsOrigin)])];
   const token = readHfToken(env);
 
@@ -328,7 +373,7 @@ export async function downloadS0rModel({
     const files = [];
     for (const spec of remote.specs) {
       const encoded = spec.remotePath.split("/").map(encodeURIComponent).join("/");
-      const url = `${remote.endpointUsed}/${DEFAULT_S0R_HF_REPO}/resolve/${remote.commitSha}/${encoded}`;
+      const url = `${remote.endpointUsed}/${DEFAULT_MODEL_HF_REPO}/resolve/${remote.commitSha}/${encoded}`;
       files.push(await downloadVerified({
         url,
         destPath: join(stageDir, spec.localName),
@@ -343,8 +388,12 @@ export async function downloadS0rModel({
     validateStagedJson(join(stageDir, LOCAL_CONFIG_FILE), join(stageDir, LOCAL_TOKENIZER_FILE));
     const manifest = {
       schemaVersion: 1,
-      repo: DEFAULT_S0R_HF_REPO,
+      displayName: MODEL_DISPLAY_NAME,
+      slug: MODEL_SLUG,
+      version: MODEL_VERSION,
+      repo: DEFAULT_MODEL_HF_REPO,
       commitSha: remote.commitSha,
+      artifactPath: MODEL_ONNX_REL_PATH,
       endpointUsed: remote.endpointUsed,
       installedAtMs: Date.now(),
       files,
@@ -362,9 +411,10 @@ export async function downloadS0rModel({
     rmSync(prevDir, { recursive: true, force: true });
 
     return {
+      rootDir: modelDir,
       weightsDir: currentDir,
       commitSha: remote.commitSha,
-      repo: DEFAULT_S0R_HF_REPO,
+      repo: DEFAULT_MODEL_HF_REPO,
       endpointUsed: remote.endpointUsed,
       manifest,
     };
@@ -374,7 +424,7 @@ export async function downloadS0rModel({
   }
 }
 
-/** Ensure `onnxruntime-node` is available for `src/s0r-serve.mjs`, installing into `<cacheDir>/s0r-runtime` if needed. */
+/** Ensure `onnxruntime-node` is available for `src/model-serve.mjs`, installing into `<cacheDir>/model-runtime` if needed. */
 export async function ensureOrtRuntime({
   cacheDir = defaultPluginCacheDir(),
   ortVersion = DEFAULT_ORT_VERSION,
@@ -383,11 +433,11 @@ export async function ensureOrtRuntime({
   const existing = findOrtPath({ cacheDir });
   if (existing) return { ok: true, path: existing, installedNow: false };
 
-  const runtimeDir = join(cacheDir, "s0r-runtime");
+  const runtimeDir = join(cacheDir, "model-runtime");
   mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
   const pkgJson = join(runtimeDir, "package.json");
   if (!existsSync(pkgJson)) {
-    writeFileSync(pkgJson, JSON.stringify({ name: "gray-magpie-s0r-runtime", private: true }, null, 2));
+    writeFileSync(pkgJson, JSON.stringify({ name: "gray-magpie-model-runtime", private: true }, null, 2));
   }
   if (typeof installer === "function") await installer({ runtimeDir, ortVersion });
   else await runPackageInstall(runtimeDir, `onnxruntime-node@${ortVersion}`);
