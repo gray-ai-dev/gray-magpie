@@ -77,7 +77,7 @@ When the Gray app is installed on this machine, the plugin also exposes the `gra
 
 ## Gray Privacy Model (Magpie Privacy)
 
-The plugin registers `magpie.privacyModels` (`src/model-serve.mjs`) and a lightweight **Settings → Plugins** panel (`panel/index.html`, served on `127.0.0.1:5328`, configurable via `modelPort` or `0` to disable). Model identity, on-disk layout, and default Hugging Face source are configured in `model.config.json`.
+The plugin registers `magpie.privacyModels` (`src/model-serve.mjs`) and a lightweight **Settings → Plugins** panel (`panel/index.html`, served on `127.0.0.1:5328`, configurable via `modelPort` or `0` to disable). The default model is [Graphite](https://huggingface.co/gray-ai/graphite). Its ONNX weights, tokenizer and configuration are public and require no Hugging Face token. Model identity, on-disk layout, and default Hugging Face source are configured in `model.config.json`.
 
 1. Open **Magpie → Settings → Plugins** and click **Install** next to **Gray Privacy Model** (reuses `~/.gray-client/model` or `~/.gray-local/model` if present, otherwise downloads and verifies the configured ONNX model from Hugging Face with `hf-mirror.com` fallback).
 2. Switch to **Settings → Privacy → Local model** and pick the registered Gray privacy model.

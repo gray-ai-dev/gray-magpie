@@ -190,6 +190,8 @@ export function findInstalledModel({
           break;
         } catch {}
       }
+      // A previous installation may have cached a different model in this slot.
+      if (manifest?.repo === "gray-ai/s0r-small") continue;
       if (manifest && Array.isArray(manifest.files)) {
         for (const entry of manifest.files) {
           if (!entry?.localName || typeof entry.size !== "number" || entry.size <= 0) continue;

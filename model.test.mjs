@@ -514,6 +514,11 @@ test("findInstalledModel prefers ~/.gray-client/model (onnx/<slug>.onnx + manife
     assert.equal(fromPlugin.installed, true);
     assert.equal(fromPlugin.source, "plugin");
     assert.equal(fromPlugin.weightsDir, pluginDir);
+    assert.equal(DEFAULT_MODEL_HF_REPO, "gray-ai/graphite");
+    writeFileSync(join(pluginDir, "manifest.json"), JSON.stringify({ repo: "gray-ai/s0r-small" }));
+    assert.equal(findInstalledModel({ grayLocalDataDir: grayClientDir, cacheDir }).installed, false);
+    writeFileSync(join(pluginDir, "manifest.json"), JSON.stringify({ repo: DEFAULT_MODEL_HF_REPO }));
+    assert.equal(findInstalledModel({ grayLocalDataDir: grayClientDir, cacheDir }).installed, true);
 
     // 2. Gray app dir (~/.gray-client/model with active.json -> releases/<id>/onnx/<slug>.onnx + manifest.json) wins over plugin cache.
     const modernRoot = join(grayClientDir, MODEL_DIR_NAME);

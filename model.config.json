@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "identity": {
     "displayName": "Graphite",
-    "version": "0.0",
+    "version": "0.5.1",
     "slug": "graphite",
-    "approximateSizeMb": 209
+    "approximateSizeMb": 136
   },
   "layout": {
     "dirName": "model",
@@ -23,12 +23,12 @@
     }
   },
   "defaultSource": {
-    "repo": "gray-ai/s0r-small",
+    "repo": "gray-ai/graphite",
     "revision": "",
     "endpoint": "https://huggingface.co",
     "fallbackEndpoints": ["https://hf-mirror.com"],
     "modelFile": "onnx/model.onnx",
-    "fallbackModelFiles": ["onnx/model.onnx", "model.onnx", "s0r-small.onnx"],
+    "fallbackModelFiles": ["onnx/model.onnx", "model.onnx"],
     "tokenizerFile": "tokenizer.json",
     "configFile": "config.json"
   },
